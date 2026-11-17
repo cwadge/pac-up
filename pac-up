@@ -1,14 +1,21 @@
 #!/bin/bash
-# shellcheck disable=SC2086
+# pac-up - Comprehensive update script for Arch Linux and derivatives
+
+# Everything below needs bash. If launched as 'sh pac-up', re-exec under bash
+# before the parser reaches any bash-only syntax.
+[ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 
 ## VARIABLES ##
+CONFIG_FILE="/etc/pac-up.conf"
+
 # Default values (overridable by config or CLI)
 EXPORT_VARS=""
 ENABLE_SYSTEM_UPDATE=true
 ENABLE_AUR_UPDATE=false
 ENABLE_CACHE_CLEAN=true
 ENABLE_ORPHAN_CLEANUP=true
-ENABLE_KERNEL_CLEANUP=true
+ORPHAN_REMOVE_UNATTENDED=false  # unattended runs only list orphans unless true
+ENABLE_KERNEL_CLEANUP=true      # remove leftover module dirs of removed kernels
 ENABLE_NEWS_CHECK=true
 ENABLE_MIRROR_OPTIMIZATION=false
 ENABLE_LOGGING=false
@@ -26,145 +33,164 @@ IONICE_LEVEL=7
 # - Leave empty to use GeoIP-based selection.
 MIRROR_COUNTRIES=""
 REFLECTOR_COUNT=10
+# NOTE: A non-zero exit from a hook named NN-critical-* (e.g. 00-critical-check)
+# is treated as fatal.
 HOOKS_DIR="/etc/pac-up.d"
 # AUR_USER: User to run yay/paru as for AUR updates (leave unset for auto-detection)
 AUR_USER=""
-# REINSTALL_HELPER: Set by --install-yay / --reinstall-yay / etc. (not a config option)
-REINSTALL_HELPER=""
 # Logging
 LOG_FILE="/var/log/pac-up.log"
-# Binaries (auto-detected if blank)
+
+## INTERNAL PATHS ##
+LOCK_FILE="/run/pac-up.lock"
+SUDOERS_DIR="/etc/sudoers.d"
+MODULES_DIR="/usr/lib/modules"
+MIRRORLIST="/etc/pacman.d/mirrorlist"
+NEWS_URL="https://archlinux.org/feeds/news/"
+AUR_GIT_BASE="https://aur.archlinux.org"
+
+## BINARIES ##
+# Auto-detected if blank
 PACMANBIN=""
+PACMANCONFBIN=""
 PACCACHEBIN=""
+CHECKUPDATESBIN=""
+PACDIFFBIN=""
 AURHELPERBIN=""
 REFLECTORBIN=""
 PACMANMIRRORSBIN=""
 CURLBIN=""
 
+## RUNTIME STATE ##
+ACTION="update"              # update | install | reset-config
+REINSTALL_HELPERS=()         # set by --install-yay / --reinstall-paru-bin / etc.
+declare -A CLI_SET=()        # CLI overrides, applied after the config file is loaded
+PAC_UNATTENDED=()            # --noconfirm for non-interactive runs
+CURRENT_STEP="starting up"
+DBPATH="/var/lib/pacman/"
+CACHEDIR="/var/cache/pacman/pkg/"
+MIRRORS_CHANGED=false
+SYSTEM_UPDATE_FAILED=false
+SYSTEM_UPDATES=""            # dry-run: pending repo updates
+SUDOERS_DROP=""              # active NOPASSWD drop-in, revoked on exit
+REINSTALL_TMP=""             # helper build directory, removed on exit
+MIRROR_TMP=""                # reflector output before validation, removed on exit
+
 ## FUNCTIONS ##
-export black='\033[0m'
-export boldblack='\033[1;0m'
-export red='\033[31m'
-export boldred='\033[1;31m'
-export green='\033[32m'
-export boldgreen='\033[1;32m'
-export yellow='\033[33m'
-export boldyellow='\033[1;33m'
-export blue='\033[34m'
-export boldblue='\033[1;34m'
-export magenta='\033[35m'
-export boldmagenta='\033[1;35m'
-export cyan='\033[36m'
-export boldcyan='\033[1;36m'
-export white='\033[37m'
-export boldwhite='\033[1;37m'
-
-cecho() {
-	local default_msg=" "
-	message=${1:-$default_msg}
-	color=${2:-black}
-	case $color in
-		black) printf '%b' "$black" ;;
-		boldblack) printf '%b' "$boldblack" ;;
-		red) printf '%b' "$red" ;;
-		boldred) printf '%b' "$boldred" ;;
-		green) printf '%b' "$green" ;;
-		boldgreen) printf '%b' "$boldgreen" ;;
-		yellow) printf '%b' "$yellow" ;;
-		boldyellow) printf '%b' "$boldyellow" ;;
-		blue) printf '%b' "$blue" ;;
-		boldblue) printf '%b' "$boldblue" ;;
-		magenta) printf '%b' "$magenta" ;;
-		boldmagenta) printf '%b' "$boldmagenta" ;;
-		cyan) printf '%b' "$cyan" ;;
-		boldcyan) printf '%b' "$boldcyan" ;;
-		white) printf '%b' "$white" ;;
-		boldwhite) printf '%b' "$boldwhite" ;;
-	esac
-	printf "%s\n" "$message"
-	tput sgr0
-	printf '%b' "$black"
-	if [ "$ENABLE_LOGGING" = "true" ]; then
-		echo "[$(date '+%Y-%m-%d %H:%M:%S')] $message" >> "$LOG_FILE"
-	fi
-	return
+Init_Colors ()
+{
+	local name
+	local -A codes=(
+		[black]='\033[0m'       [boldblack]='\033[1;0m'
+		[red]='\033[31m'        [boldred]='\033[1;31m'
+		[green]='\033[32m'      [boldgreen]='\033[1;32m'
+		[yellow]='\033[33m'     [boldyellow]='\033[1;33m'
+		[blue]='\033[34m'       [boldblue]='\033[1;34m'
+		[magenta]='\033[35m'    [boldmagenta]='\033[1;35m'
+		[cyan]='\033[36m'       [boldcyan]='\033[1;36m'
+		[white]='\033[37m'      [boldwhite]='\033[1;37m'
+	)
+	# No colour codes when stdout isn't a terminal (cron mail, logs, pipes).
+	# The variables stay exported either way so hooks can use them.
+	for name in "${!codes[@]}"; do
+		if [ -t 1 ]; then
+			printf -v "$name" '%s' "${codes[$name]}"
+		else
+			printf -v "$name" '%s' ""
+		fi
+		export "${name?}"
+	done
 }
-# End color handling functions #
 
-# Begin border functions #
-Print_Header() {
+cecho ()
+{
+	local message="${1:- }"
+	local color="${2:-black}"
+	printf '%b%s%b\n' "${!color:-}" "$message" "${black:-}"
+	if [ "$ENABLE_LOGGING" = "true" ]; then
+		printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$message" >> "$LOG_FILE" 2>/dev/null || true
+	fi
+}
+
+Print_Header ()
+{
 	local message="$1"
 	local color="${2:-boldblue}"
 	local content_width=64
+	local padding_total=$(( content_width - ${#message} ))
+	if [ "$padding_total" -lt 0 ]; then padding_total=0; fi
+	local padding_left=$(( padding_total / 2 ))
+	local padding_right=$(( padding_total - padding_left ))
 
-	local msg_len=${#message}
-	local padding_total=$((content_width - msg_len))
-	local padding_left=$((padding_total / 2))
-	local padding_right=$((padding_total - padding_left))
-
-	case $color in
-		black) printf '%b' "$black" ;;
-		boldblack) printf '%b' "$boldblack" ;;
-		red) printf '%b' "$red" ;;
-		boldred) printf '%b' "$boldred" ;;
-		green) printf '%b' "$green" ;;
-		boldgreen) printf '%b' "$boldgreen" ;;
-		yellow) printf '%b' "$yellow" ;;
-		boldyellow) printf '%b' "$boldyellow" ;;
-		blue) printf '%b' "$blue" ;;
-		boldblue) printf '%b' "$boldblue" ;;
-		magenta) printf '%b' "$magenta" ;;
-		boldmagenta) printf '%b' "$boldmagenta" ;;
-		cyan) printf '%b' "$cyan" ;;
-		boldcyan) printf '%b' "$boldcyan" ;;
-		white) printf '%b' "$white" ;;
-		boldwhite) printf '%b' "$boldwhite" ;;
-	esac
-
+	printf '%b' "${!color:-}"
 	printf "╔════════════════════════════════════════════════════════════════╗\n"
-	printf "║%*s%s%*s║\n" $padding_left "" "$message" $padding_right ""
+	printf "║%*s%s%*s║\n" "$padding_left" "" "$message" "$padding_right" ""
 	printf "╚════════════════════════════════════════════════════════════════╝\n"
-
-	tput sgr0
-	printf '%b' "$black"
-}
-# End border functions #
-
-Bypass_Handler() {
-	# Used with || to prevent pipefail from triggering on expected failures
-	return 0
+	printf '%b' "${black:-}"
 }
 
-Error_Handler() {
+Error_Handler ()
+{
+	# Inside a subshell (command substitution, process substitution, ( ... )):
+	# exit quietly and let the parent shell report the failure exactly once.
+	if [ "$BASHPID" != "$$" ]; then
+		exit 1
+	fi
+	trap - ERR
+	# Re-entrancy guard: a failing critical fail.d hook lands back here.
+	if [ -n "${IN_ERROR_HANDLER:-}" ]; then
+		exit 1
+	fi
+	IN_ERROR_HANDLER=1
 	cecho "[FATAL] Script aborted while $CURRENT_STEP." boldred
 	echo
-	Run_Hooks "fail"
+	if [ "$ENABLE_HOOKS" = "true" ]; then
+		Run_Hooks "fail"
+	fi
 	exit 1
 }
 
-Warn_Handler() {
+Bypass_Handler ()
+{
+	: # Used with || to swallow expected failures
+}
+
+Warn_Handler ()
+{
 	cecho "[WARNING] Something unexpected happened while $CURRENT_STEP." boldyellow
 	cecho "[INFO] Continuing anyway..." cyan
 }
 
-Set_BASH_Options() {
-	CURRENT_STEP="setting BASH options"
-	if [ -z "$BASH_VERSION" ]; then
-		cecho "[WARNING] This script wasn't run in BASH (are you using 'sh'?)" boldyellow
-		cecho "          It may function, but error handling will be less robust." boldyellow
-		if [ "$INTERACTIVE" = "true" ]; then
-			read -r -p "==> Continue anyway? [N/y] " REPLY
-			case "$REPLY" in
-				([yY]|[yY][eE][sS]) echo "" ;;
-				(*) echo ; Error_Handler ;;
-			esac
-		else
-			cecho "[INFO] Non-interactive mode, continuing despite non-BASH shell." cyan
-		fi
-	else
-		set -o pipefail
-		trap 'Error_Handler' ERR
+Cleanup_On_Exit ()
+{
+	Sudoers_Revoke
+	if [ -n "$REINSTALL_TMP" ] && [ -d "$REINSTALL_TMP" ]; then
+		rm -rf "$REINSTALL_TMP"
 	fi
+	if [ -n "$MIRROR_TMP" ] && [ -f "$MIRROR_TMP" ]; then
+		rm -f "$MIRROR_TMP"
+	fi
+}
+
+Set_BASH_Options ()
+{
+	# errtrace (-E) makes the ERR trap fire inside functions and subshells too.
+	set -E -o pipefail
+	trap 'Error_Handler' ERR
+	# Turn signals into a normal exit so the EXIT trap (which revokes the
+	# temporary sudoers grant) always runs.
+	trap 'Cleanup_On_Exit' EXIT
+	trap 'exit 129' HUP
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	umask 022
+}
+
+# Prompt helper: read a reply, treating EOF as an empty answer.
+Ask ()
+{
+	REPLY=""
+	read -r -p "$1" REPLY || REPLY=""
 }
 
 Show_Help() {
@@ -178,7 +204,7 @@ Options:
   --no-system-update       Skip system package updates
   --no-cache-clean         Skip package cache cleanup
   --no-orphan-cleanup      Skip orphaned package removal
-  --no-kernel-cleanup      Skip old kernel removal
+  --no-kernel-cleanup      Skip removing leftovers of removed kernels
   --no-news                Skip Arch news check
   --no-hooks               Skip running hook scripts
   --no-optimize-mirrors    Skip optimizing the mirror list
@@ -188,8 +214,9 @@ Options:
   --aur-user=USERNAME      Specify user for AUR updates (overrides config/detection)
   --system-update          Update system packages
   --cache-clean            Perform package cache cleanup
-  --orphan-cleanup         Cleanup orphaned packages
-  --kernel-cleanup         Remove old kernels
+  --orphan-cleanup         Cleanup orphaned packages (unattended runs only list
+                           them unless ORPHAN_REMOVE_UNATTENDED=true)
+  --kernel-cleanup         Remove leftover module directories of removed kernels
   --news                   Check the Arch news RSS feed
   --hooks                  Run hook scripts
   --optimize-mirrors       Optimize mirror list (reflector or pacman-mirrors)
@@ -198,82 +225,140 @@ Options:
   --dry-run                Show what would be done without making changes
   --dry-run-hooks          Run hook scripts in dry-run mode (default; IS_DRY_RUN=true exported)
   --no-dry-run-hooks       List hooks in dry-run mode without executing them
-  --install                Create config and hook directories
-  --install-yay            Install or reinstall yay from the AUR (alias: --reinstall-yay)
-  --reinstall-yay          Install or reinstall yay from the AUR (alias: --install-yay)
-  --install-paru           Install or reinstall paru from the AUR (alias: --reinstall-paru)
-  --reinstall-paru         Install or reinstall paru from the AUR (alias: --install-paru)
   --help                   Display this help message
 
-See /etc/pac-up.conf for more configuration options.
+Maintenance actions (run instead of an update):
+  --install                Create the config file, hook directories and sample
+                           hook where missing. Never overwrites anything.
+  --reset-config           Restore $CONFIG_FILE to defaults. The current file is
+                           backed up alongside it first; hooks are not touched.
+  --install-yay            Install or reinstall yay from the AUR (alias: --reinstall-yay)
+  --install-yay-bin        Install or reinstall prebuilt yay-bin; no Go toolchain
+                           needed (alias: --reinstall-yay-bin)
+  --install-paru           Install or reinstall paru from the AUR (alias: --reinstall-paru)
+  --install-paru-bin       Install or reinstall prebuilt paru-bin; no Rust toolchain
+                           needed (alias: --reinstall-paru-bin)
+
+See $CONFIG_FILE for more configuration options.
 EOF
+}
+
+Set_Action() {
+	if [ "$ACTION" != "update" ] && [ "$ACTION" != "$1" ]; then
+		cecho "[FATAL] --$ACTION and --$1 cannot be combined." red
+		exit 1
+	fi
+	ACTION="$1"
 }
 
 Parse_Arguments() {
 	CURRENT_STEP="parsing command line arguments"
 	while [ $# -gt 0 ]; do
 		case "$1" in
-			--no-interactive) INTERACTIVE=false ;;
-			--no-system-update) ENABLE_SYSTEM_UPDATE=false ;;
-			--no-cache-clean) ENABLE_CACHE_CLEAN=false ;;
-			--no-orphan-cleanup) ENABLE_ORPHAN_CLEANUP=false ;;
-			--no-kernel-cleanup) ENABLE_KERNEL_CLEANUP=false ;;
-			--no-news) ENABLE_NEWS_CHECK=false ;;
-			--no-hooks) ENABLE_HOOKS=false ;;
-			--no-optimize-mirrors) ENABLE_MIRROR_OPTIMIZATION=false ;;
-			--no-aur-update) ENABLE_AUR_UPDATE=false ;;
-			--interactive) INTERACTIVE=true ;;
-			--system-update) ENABLE_SYSTEM_UPDATE=true ;;
-			--cache-clean) ENABLE_CACHE_CLEAN=true ;;
-			--orphan-cleanup) ENABLE_ORPHAN_CLEANUP=true ;;
-			--kernel-cleanup) ENABLE_KERNEL_CLEANUP=true ;;
-			--news) ENABLE_NEWS_CHECK=true ;;
-			--hooks) ENABLE_HOOKS=true ;;
-			--optimize-mirrors) ENABLE_MIRROR_OPTIMIZATION=true ;;
-			--mirror-countries=*) MIRROR_COUNTRIES="${1#*=}" ;;
-			--mirror-count=*) REFLECTOR_COUNT="${1#*=}" ;;
-			--aur-update) ENABLE_AUR_UPDATE=true ;;
-			--aur-user=*) AUR_USER="${1#*=}" ;;
-			--dry-run) DRY_RUN=true ;;
-			--dry-run-hooks) DRY_RUN_HOOKS=true ;;
-			--no-dry-run-hooks) DRY_RUN_HOOKS=false ;;
-			--install) Create_Config; Create_Hook_Dirs; exit 0 ;;
-			--install-yay|--reinstall-yay) REINSTALL_HELPER="${REINSTALL_HELPER:+$REINSTALL_HELPER }yay" ;;
-			--install-paru|--reinstall-paru) REINSTALL_HELPER="${REINSTALL_HELPER:+$REINSTALL_HELPER }paru" ;;
+			--no-interactive) CLI_SET[INTERACTIVE]=false ;;
+			--no-system-update) CLI_SET[ENABLE_SYSTEM_UPDATE]=false ;;
+			--no-cache-clean) CLI_SET[ENABLE_CACHE_CLEAN]=false ;;
+			--no-orphan-cleanup) CLI_SET[ENABLE_ORPHAN_CLEANUP]=false ;;
+			--no-kernel-cleanup) CLI_SET[ENABLE_KERNEL_CLEANUP]=false ;;
+			--no-news) CLI_SET[ENABLE_NEWS_CHECK]=false ;;
+			--no-hooks) CLI_SET[ENABLE_HOOKS]=false ;;
+			--no-optimize-mirrors) CLI_SET[ENABLE_MIRROR_OPTIMIZATION]=false ;;
+			--no-aur-update) CLI_SET[ENABLE_AUR_UPDATE]=false ;;
+			--interactive) CLI_SET[INTERACTIVE]=true ;;
+			--system-update) CLI_SET[ENABLE_SYSTEM_UPDATE]=true ;;
+			--cache-clean) CLI_SET[ENABLE_CACHE_CLEAN]=true ;;
+			--orphan-cleanup) CLI_SET[ENABLE_ORPHAN_CLEANUP]=true ;;
+			--kernel-cleanup) CLI_SET[ENABLE_KERNEL_CLEANUP]=true ;;
+			--news) CLI_SET[ENABLE_NEWS_CHECK]=true ;;
+			--hooks) CLI_SET[ENABLE_HOOKS]=true ;;
+			--optimize-mirrors) CLI_SET[ENABLE_MIRROR_OPTIMIZATION]=true ;;
+			--mirror-countries=*) CLI_SET[MIRROR_COUNTRIES]="${1#*=}" ;;
+			--mirror-count=*) CLI_SET[REFLECTOR_COUNT]="${1#*=}" ;;
+			--aur-update) CLI_SET[ENABLE_AUR_UPDATE]=true ;;
+			--aur-user=*) CLI_SET[AUR_USER]="${1#*=}" ;;
+			--dry-run) CLI_SET[DRY_RUN]=true ;;
+			--dry-run-hooks) CLI_SET[DRY_RUN_HOOKS]=true ;;
+			--no-dry-run-hooks) CLI_SET[DRY_RUN_HOOKS]=false ;;
+			--install) Set_Action install ;;
+			--reset-config) Set_Action reset-config ;;
+			--install-yay|--reinstall-yay) REINSTALL_HELPERS+=(yay) ;;
+			--install-yay-bin|--reinstall-yay-bin) REINSTALL_HELPERS+=(yay-bin) ;;
+			--install-paru|--reinstall-paru) REINSTALL_HELPERS+=(paru) ;;
+			--install-paru-bin|--reinstall-paru-bin) REINSTALL_HELPERS+=(paru-bin) ;;
 			--help) Show_Help; exit 0 ;;
 			*) cecho "[FATAL] Unknown argument: $1" red ; Show_Help; exit 1 ;;
 		esac
 		shift
 	done
+	if [ "${#REINSTALL_HELPERS[@]}" -gt 0 ] && [ "$ACTION" != "update" ]; then
+		cecho "[FATAL] --$ACTION can't be combined with an AUR helper (re)install." red
+		exit 1
+	fi
+}
+
+Apply_CLI_Overrides() {
+	local key
+	for key in "${!CLI_SET[@]}"; do
+		printf -v "$key" '%s' "${CLI_SET[$key]}"
+	done
+}
+
+Validate_Config() {
+	CURRENT_STEP="validating configuration"
 	if ! [[ "$REFLECTOR_COUNT" =~ ^[0-9]+$ ]] || [ "$REFLECTOR_COUNT" -lt 1 ]; then
 		cecho "[WARNING] Invalid mirror count '$REFLECTOR_COUNT', defaulting to 10" boldyellow
 		REFLECTOR_COUNT=10
 	fi
 }
 
+Require_Root() {
+	if [ "$EUID" -ne 0 ]; then
+		cecho "[FATAL] pac-up must be run as root." red
+		exit 1
+	fi
+}
+
+Acquire_Lock() {
+	CURRENT_STEP="acquiring the run lock"
+	exec 9>"$LOCK_FILE"
+	if ! flock -n 9; then
+		cecho "[FATAL] Another pac-up run is in progress (lock: $LOCK_FILE)." red
+		exit 1
+	fi
+}
+
 Load_Config() {
 	CURRENT_STEP="loading configuration"
-	CONFIG_FILE="/etc/pac-up.conf"
 	if [ -f "$CONFIG_FILE" ]; then
 		cecho "[INFO] Loading configuration from $CONFIG_FILE" cyan
-		# shellcheck source=/etc/pac-up.conf
-		source "$CONFIG_FILE"
+		# shellcheck disable=SC1090
+		source "$CONFIG_FILE" || {
+			cecho "[ERROR] $CONFIG_FILE could not be loaded. Fix it, or restore defaults with --reset-config." red
+			Error_Handler
+		}
 	else
 		cecho "[INFO] No config file at $CONFIG_FILE, using defaults" cyan
 	fi
 }
 
-Create_Config() {
-	CURRENT_STEP="creating configuration"
-	cat > "/etc/pac-up.conf" << 'EOT'
+Default_Config_Text() {
+	cat << 'EOT'
 # Configuration file for pac-up
-# Re-run with --install to reset to defaults
+# 'pac-up --reset-config' restores these defaults (your file is backed up first).
 
+# Variables to export during the run (space-separated list), e.g. for hooks.
 EXPORT_VARS=""
 ENABLE_SYSTEM_UPDATE=true
+# AUR updates need an interactive run; unattended runs skip them.
 ENABLE_AUR_UPDATE=false
 ENABLE_CACHE_CLEAN=true
 ENABLE_ORPHAN_CLEANUP=true
+# Orphaned packages are removed in interactive runs after you confirm the list.
+# Unattended runs only list them unless this is true. Review the list at least
+# once before enabling: packages you use directly but that were installed as
+# dependencies show up as orphans too (keep one with: pacman -D --asexplicit PKG).
+ORPHAN_REMOVE_UNATTENDED=false
+# Remove module directories left behind by kernels that are no longer installed.
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_NEWS_CHECK=true
 ENABLE_MIRROR_OPTIMIZATION=false
@@ -282,6 +367,10 @@ ENABLE_HOOKS=true
 # Run hook scripts in dry-run mode; IS_DRY_RUN=true is exported so hooks can
 # check it and skip side effects. Set to false to only list hooks instead.
 DRY_RUN_HOOKS=true
+# Set to false to suppress all prompts (cron/unattended runs). pacman then runs
+# with --noconfirm. The --no-interactive CLI flag overrides this setting.
+# INTERACTIVE=false
+# Resource management (only applicable to non-interactive mode)
 NICE_LEVEL=10
 USE_IONICE=true
 IONICE_CLASS=2
@@ -292,28 +381,35 @@ IONICE_LEVEL=7
 # - Leave empty to use GeoIP-based selection.
 MIRROR_COUNTRIES=""
 REFLECTOR_COUNT=10
+# Hook directories live here. A non-zero exit from a hook named NN-critical-*
+# aborts the run.
 HOOKS_DIR="/etc/pac-up.d"
 # AUR_USER: User to run yay/paru as for AUR updates (leave unset for auto-detection)
 AUR_USER=""
+LOG_FILE="/var/log/pac-up.log"
 EOT
-cecho "[INFO] Initial config created at /etc/pac-up.conf" cyan
 }
 
-Create_Hook_Dirs() {
-	CURRENT_STEP="creating hook directories"
-	mkdir -p "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d" || Error_Handler
-	chmod 755 "${HOOKS_DIR}" "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d" || Error_Handler
-	cecho "[INFO] Hook directories created at ${HOOKS_DIR}" cyan
-	# Create a sample hook
-	CURRENT_STEP="populating sample hook"
-	cat > "${HOOKS_DIR}/pre.d/00-example" << 'EOT' || Error_Handler
+Write_Default_Config() {
+	CURRENT_STEP="writing default configuration"
+	local tmp
+	tmp=$(mktemp "${CONFIG_FILE}.XXXXXX")
+	Default_Config_Text > "$tmp"
+	chmod 644 "$tmp"
+	mv -f "$tmp" "$CONFIG_FILE"
+}
+
+Sample_Hook_Text() {
+	cat << 'EOT'
 #!/bin/bash
 # Example pre-update hook for pac-up
 #
 # Hook naming:
 #   Hooks run in lexical order. Prefix with NN- to control sequence.
-#   Hooks with 'critical' in the name (e.g. 00-critical-check) will
-#   abort the entire pac-up run if they exit non-zero.
+#   Hooks named NN-critical-* (e.g. 00-critical-check) abort the entire
+#   pac-up run if they exit non-zero.
+#
+# Hooks run with stdin redirected from /dev/null.
 #
 # Dry-run awareness:
 #   pac-up exports IS_DRY_RUN=true when run with --dry-run.
@@ -327,11 +423,77 @@ fi
 # Your pre-update actions go here.
 exit 0
 EOT
-CURRENT_STEP="setting permissions on sample hook"
-chmod 755 "${HOOKS_DIR}/pre.d/00-example" || Error_Handler
-cecho "[INFO] Sample hook created at ${HOOKS_DIR}/pre.d/00-example" cyan
 }
 
+# --install: create whatever is missing, never touch what exists.
+Install_Skeleton() {
+	CURRENT_STEP="installing pac-up skeleton"
+	local dir sample="${HOOKS_DIR}/pre.d/00-example" create_sample=false
+
+	if [ -e "$CONFIG_FILE" ]; then
+		cecho "[INFO] $CONFIG_FILE already exists, leaving it untouched (--reset-config restores defaults)." cyan
+	elif [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Would create $CONFIG_FILE" cyan
+	else
+		Write_Default_Config
+		cecho "[INFO] Created $CONFIG_FILE" cyan
+	fi
+
+	# Only seed the sample hook into a pre.d we create; if pre.d already exists,
+	# a missing sample was most likely deleted on purpose.
+	if [ ! -d "${HOOKS_DIR}/pre.d" ]; then
+		create_sample=true
+	fi
+	for dir in "$HOOKS_DIR" "${HOOKS_DIR}/pre.d" "${HOOKS_DIR}/post.d" "${HOOKS_DIR}/fail.d"; do
+		if [ -d "$dir" ]; then
+			continue
+		fi
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would create $dir" cyan
+		else
+			mkdir -p "$dir"
+			chmod 755 "$dir"
+			cecho "[INFO] Created $dir" cyan
+		fi
+	done
+	if [ "$create_sample" = "true" ] && [ ! -e "$sample" ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would create sample hook $sample" cyan
+		else
+			Sample_Hook_Text > "$sample"
+			chmod 755 "$sample"
+			cecho "[INFO] Sample hook created at $sample" cyan
+		fi
+	fi
+	cecho "[INFO] Install complete." cyan
+}
+
+# --reset-config: back up the current config, then write defaults.
+Reset_Config() {
+	CURRENT_STEP="resetting configuration to defaults"
+	local backup
+	if [ "$INTERACTIVE" = "true" ] && [ "$DRY_RUN" != "true" ]; then
+		Ask "==> Replace $CONFIG_FILE with the defaults? [y/N] "
+		case "$REPLY" in
+			[yY]|[yY][eE][sS]) ;;
+			*) cecho "[INFO] Reset cancelled." cyan; return 0 ;;
+		esac
+	fi
+	backup="${CONFIG_FILE}.bak.$(date '+%Y%m%d-%H%M%S')"
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ -e "$CONFIG_FILE" ]; then
+			cecho "[DRY-RUN] Would back up $CONFIG_FILE to $backup" cyan
+		fi
+		cecho "[DRY-RUN] Would write default configuration to $CONFIG_FILE" cyan
+		return 0
+	fi
+	if [ -e "$CONFIG_FILE" ]; then
+		cp -p "$CONFIG_FILE" "$backup"
+		cecho "[INFO] Previous configuration saved to $backup" cyan
+	fi
+	Write_Default_Config
+	cecho "[INFO] $CONFIG_FILE reset to defaults. Hook scripts were not touched." cyan
+}
 
 Apply_Resource_Limits() {
 	CURRENT_STEP="applying resource limits"
@@ -346,297 +508,449 @@ Apply_Resource_Limits() {
 }
 
 Run_Hooks() {
-	CURRENT_STEP="running user-defined hooks"
-	local hook_type="$1"
-	if [ "$ENABLE_HOOKS" != "true" ] || [ ! -d "${HOOKS_DIR}/${hook_type}.d" ]; then
+	local hook_type="$1" hooks_path hook hook_name hook_status
+	if [ "$ENABLE_HOOKS" != "true" ]; then
 		return 0
 	fi
+	hooks_path="${HOOKS_DIR}/${hook_type}.d"
+	if [ ! -d "$hooks_path" ]; then
+		return 0
+	fi
+	CURRENT_STEP="running $hook_type hooks"
 	cecho "[INFO] Running $hook_type hooks" cyan
 
-	# In dry-run mode with hook execution disabled: list hooks without running them
-	if [ "$DRY_RUN" = "true" ] && [ "${DRY_RUN_HOOKS:-true}" = "false" ]; then
-		find "${HOOKS_DIR}/${hook_type}.d" -type f -executable | sort | while read -r hook; do
-		hook_name=$(basename "$hook")
-		cecho "[DRY-RUN] Would run hook: $hook_name" cyan
-	done
-	return 0
-	fi
-
-	# Execute hooks; in dry-run mode warn if a hook does not check IS_DRY_RUN
-	find "${HOOKS_DIR}/${hook_type}.d" -type f -executable | sort | while read -r hook; do
-	hook_name=$(basename "$hook")
-	if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
-		cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
-	fi
-	cecho "[INFO] Running hook: $hook_name" cyan
-	"$hook"
-	hook_status=$?
-	if [ "$hook_status" -ne 0 ]; then
-		Warn_Handler
-		if [[ "$hook_name" =~ ^[0-9][0-9]-critical- ]]; then
-			cecho "[ERROR] Critical hook $hook_name failed with exit code $hook_status" red
-			Error_Handler
+	# Process substitution keeps the loop in the main shell, so Error_Handler
+	# runs once and actually stops the script.
+	while IFS= read -r -d '' hook; do
+		hook_name="${hook##*/}"
+		if [ "$DRY_RUN" = "true" ] && [ "${DRY_RUN_HOOKS:-true}" = "false" ]; then
+			cecho "[DRY-RUN] Would run hook: $hook_name" cyan
+			continue
 		fi
-	fi
-done
+		if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
+			cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
+		fi
+		cecho "[INFO] Running hook: $hook_name" cyan
+		hook_status=0
+		# stdin from /dev/null: a hook that reads stdin must not eat the hook list.
+		# fd 9 (the run lock) is closed so a daemon spawned by a hook can't hold it.
+		"$hook" </dev/null 9>&- || hook_status=$?
+		if [ "$hook_status" -ne 0 ]; then
+			if [[ "$hook_name" =~ ^[0-9][0-9]-critical- ]]; then
+				CURRENT_STEP="running critical $hook_type hook $hook_name"
+				cecho "[ERROR] Critical hook $hook_name failed with exit code $hook_status, aborting." red
+				Error_Handler
+			fi
+			cecho "[WARNING] Hook $hook_name exited with status $hook_status, continuing." boldyellow
+		fi
+	done < <(find "$hooks_path" -mindepth 1 -maxdepth 1 -type f -executable -print0 2>/dev/null | LC_ALL=C sort -z || true)
 }
 
 Initialize_Logging() {
 	if [ "$ENABLE_LOGGING" = "true" ]; then
 		CURRENT_STEP="initializing logging"
-		LOG_DIR=$(dirname "$LOG_FILE")
-		mkdir -p "$LOG_DIR" || {
-			cecho "[WARNING] Could not create $LOG_DIR, disabling logging" boldyellow
-					ENABLE_LOGGING=false
-					return
-				}
-				echo "==== pac-up run started at $(date) ====" >> "$LOG_FILE"
+		local log_dir
+		log_dir=$(dirname "$LOG_FILE")
+		if [ ! -d "$log_dir" ]; then
+			mkdir -p "$log_dir" 2>/dev/null || {
+				cecho "[WARNING] Could not create $log_dir, disabling logging" boldyellow
+				ENABLE_LOGGING=false
+				return 0
+			}
+		fi
+		if [ ! -w "$log_dir" ] || { [ -f "$LOG_FILE" ] && [ ! -w "$LOG_FILE" ]; }; then
+			cecho "[WARNING] No write permission for $LOG_FILE, disabling logging" boldyellow
+			ENABLE_LOGGING=false
+			return 0
+		fi
+		echo "==== pac-up run started at $(date) ====" >> "$LOG_FILE"
 	fi
 }
 
 Detect_Bin_Paths() {
 	CURRENT_STEP="detecting binary paths"
 	# Detect all binaries silently; Sanity_Check determines consequences of absence
-	# '|| true' prevents the ERR trap from firing when a binary isn't installed
-	PACMANBIN="$(command -v pacman    2>/dev/null || true)"
-	PACCACHEBIN="$(command -v paccache 2>/dev/null || true)"
-	CURLBIN="$(command -v curl       2>/dev/null || true)"
-	if command -v paru >/dev/null 2>&1; then
-		AURHELPERBIN="$(command -v paru)"
-	elif command -v yay >/dev/null 2>&1; then
-		AURHELPERBIN="$(command -v yay)"
+	if [ -z "$PACMANBIN" ];       then PACMANBIN="$(command -v pacman 2>/dev/null || true)"; fi
+	if [ -z "$PACMANCONFBIN" ];   then PACMANCONFBIN="$(command -v pacman-conf 2>/dev/null || true)"; fi
+	if [ -z "$PACCACHEBIN" ];     then PACCACHEBIN="$(command -v paccache 2>/dev/null || true)"; fi
+	if [ -z "$CHECKUPDATESBIN" ]; then CHECKUPDATESBIN="$(command -v checkupdates 2>/dev/null || true)"; fi
+	if [ -z "$PACDIFFBIN" ];      then PACDIFFBIN="$(command -v pacdiff 2>/dev/null || true)"; fi
+	if [ -z "$CURLBIN" ];         then CURLBIN="$(command -v curl 2>/dev/null || true)"; fi
+	if [ -z "$AURHELPERBIN" ]; then
+		AURHELPERBIN="$(command -v paru 2>/dev/null || command -v yay 2>/dev/null || true)"
 	fi
+}
+
+Setup_Unattended() {
+	if [ "$INTERACTIVE" = "false" ]; then
+		# pacman's "yes" is --noconfirm; -y means --refresh.
+		PAC_UNATTENDED=(--noconfirm)
+	fi
+}
+
+Detect_Pacman_Paths() {
+	CURRENT_STEP="reading pacman configuration"
+	local value
+	if [ -x "$PACMANCONFBIN" ]; then
+		value=$("$PACMANCONFBIN" DBPath 2>/dev/null) || value=""
+		if [ -n "$value" ]; then DBPATH="$value"; fi
+		value=$("$PACMANCONFBIN" CacheDir 2>/dev/null) || value=""
+		value="${value%%$'\n'*}"
+		if [ -n "$value" ]; then CACHEDIR="$value"; fi
+	fi
+	DBPATH="${DBPATH%/}"
+	CACHEDIR="${CACHEDIR%/}"
 }
 
 Sanity_Check() {
 	CURRENT_STEP="performing sanity check"
-	if [ ! -f "$PACMANBIN" ]; then
+	if [ ! -x "$PACMANBIN" ]; then
 		cecho "[ERROR] pacman not found. Is this an Arch-based system?" red
 		Error_Handler
 	fi
-	if [ "$ENABLE_NEWS_CHECK" = "true" ] && [ ! -f "$CURLBIN" ]; then
+	if [ "$ENABLE_NEWS_CHECK" = "true" ] && [ ! -x "$CURLBIN" ]; then
 		cecho "[INFO] curl not found, disabling news check" cyan
 		ENABLE_NEWS_CHECK=false
 	fi
+	if [ ! -x "$CHECKUPDATESBIN" ] || [ ! -x "$PACCACHEBIN" ] || [ ! -x "$PACDIFFBIN" ]; then
+		cecho "[INFO] Some features work best with pacman-contrib installed (checkupdates, paccache, pacdiff)." cyan
+	fi
 }
 
+# A db.lck means another package manager is running, or a crashed one left the
+# lock behind. Every pacman step would fail either way, so stop here.
+Check_Pacman_Lock() {
+	CURRENT_STEP="checking the pacman database lock"
+	local lock="$DBPATH/db.lck"
+	if [ ! -e "$lock" ]; then
+		return 0
+	fi
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] $lock exists: a real run would stop here." yellow
+		return 0
+	fi
+	# pamac-daemon (Manjaro) and packagekitd (software centers) refresh in the
+	# background and hold the lock while they do.
+	if pgrep -x 'pacman|yay|paru|pamac|pamac-daemon|packagekitd|octopi-helper' >/dev/null 2>&1; then
+		cecho "[ERROR] Another package manager is running ($lock exists). Try again when it finishes." red
+	else
+		cecho "[ERROR] $lock exists but no package manager seems to be running." red
+		cecho "        If you're sure nothing is using pacman (including Pamac or a software center)," red
+		cecho "        a crashed pacman left the lock behind: remove it with 'rm $lock'." red
+	fi
+	Error_Handler
+}
+
+## AUR USER & SUDO ##
+# Sets AUR_RUN_USER. Returns 1 (after explaining why) if there's no usable user.
+Resolve_AUR_User() {
+	AUR_RUN_USER="${AUR_USER:-${SUDO_USER:-}}"
+	if [ -z "$AUR_RUN_USER" ]; then
+		cecho "[ERROR] No user for AUR operations. Set AUR_USER in $CONFIG_FILE, use --aur-user=, or run via sudo." red
+		return 1
+	fi
+	if ! [[ "$AUR_RUN_USER" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || ! id "$AUR_RUN_USER" >/dev/null 2>&1; then
+		cecho "[ERROR] User '$AUR_RUN_USER' does not exist." red
+		return 1
+	fi
+	if [ "$(id -u "$AUR_RUN_USER")" -eq 0 ]; then
+		cecho "[ERROR] AUR packages can't be built as root; set AUR_USER to a regular user." red
+		return 1
+	fi
+	return 0
+}
+
+# yay/paru run as the user but call 'sudo pacman' to install what they built.
+# Grant that, NOPASSWD and pacman only, for the duration of the AUR step. The
+# grant is equivalent to root for that user, so it's revoked on every exit path
+# (see Set_BASH_Options) and swept at startup in case of SIGKILL or power loss.
+Sudoers_Grant() {
+	local user="$1" tmp
+	if ! command -v sudo >/dev/null 2>&1 || ! command -v visudo >/dev/null 2>&1; then
+		cecho "[ERROR] sudo is required for AUR helpers to install packages." red
+		return 1
+	fi
+	# A name containing '.' is ignored by sudo, so the file is inert until renamed.
+	tmp=$(mktemp "$SUDOERS_DIR/.pac-up.XXXXXX")
+	printf '%s ALL=(root) NOPASSWD: %s\n' "$user" "$PACMANBIN" > "$tmp"
+	chmod 440 "$tmp"
+	if ! visudo -cqf "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp"
+		cecho "[ERROR] Generated sudoers rule failed validation; not installing it." red
+		return 1
+	fi
+	SUDOERS_DROP="$SUDOERS_DIR/99-pac-up-aur-$$"
+	mv -f "$tmp" "$SUDOERS_DROP"
+}
+
+Sudoers_Revoke() {
+	if [ -n "$SUDOERS_DROP" ]; then
+		rm -f "$SUDOERS_DROP"
+		SUDOERS_DROP=""
+	fi
+}
+
+# Runs under the run lock, so any grant still present belongs to a dead run.
+Sweep_Stale_Sudoers() {
+	local f
+	for f in "$SUDOERS_DIR"/99-pac-up-aur-* "$SUDOERS_DIR"/.pac-up.*; do
+		if [ -e "$f" ]; then
+			cecho "[WARNING] Removing stale sudoers grant left by an interrupted run: $f" boldyellow
+			rm -f "$f"
+		fi
+	done
+}
+
+## MAIN STEPS ##
 Optimize_Mirrors() {
 	CURRENT_STEP="optimizing mirror list"
-	if [ "$ENABLE_MIRROR_OPTIMIZATION" = "true" ]; then
-		# Check for reflector first
-		REFLECTORBIN=$(which reflector 2>/dev/null) || cecho "[INFO] reflector not found, checking for pacman-mirrors..." cyan
-		if [ -n "$REFLECTORBIN" ]; then
-			if [ "$DRY_RUN" = "true" ]; then
-				if [ -n "$MIRROR_COUNTRIES" ]; then
-					cecho "[DRY-RUN] Would optimize mirror list with reflector:" cyan
-					cecho "[DRY-RUN]   Countries: $MIRROR_COUNTRIES" cyan
-					cecho "[DRY-RUN]   Count: $REFLECTOR_COUNT mirrors" cyan
-					cecho "[DRY-RUN]   Protocol: HTTPS" cyan
-					cecho "[DRY-RUN]   Sort by: rate" cyan
-				else
-					cecho "[DRY-RUN] Would optimize mirror list with reflector (all available mirrors)" cyan
-					cecho "[DRY-RUN]   Count: $REFLECTOR_COUNT mirrors" cyan
-				fi
-			else
-				if [ -n "$MIRROR_COUNTRIES" ]; then
-					cecho "[INFO] Optimizing mirror list with reflector (countries: $MIRROR_COUNTRIES, count: $REFLECTOR_COUNT)..." cyan
-					$REFLECTORBIN --protocol https --country "$MIRROR_COUNTRIES" --latest "$REFLECTOR_COUNT" --sort rate --save /etc/pacman.d/mirrorlist || Warn_Handler
-				else
-					cecho "[WARNING] MIRROR_COUNTRIES unset for reflector, using all available mirrors..." boldyellow
-					$REFLECTORBIN --protocol https --latest "$REFLECTOR_COUNT" --sort rate --save /etc/pacman.d/mirrorlist || Warn_Handler
-				fi
-			fi
-		else
-			# Only check pacman-mirrors if reflector is not found
-			PACMANMIRRORSBIN=$(which pacman-mirrors 2>/dev/null) || {
-				cecho "[WARNING] pacman-mirrors not found, disabling mirror optimization" boldyellow
-							ENABLE_MIRROR_OPTIMIZATION=false
-							return
-						}
-						if [ "$DRY_RUN" = "true" ]; then
-							if [ -n "$MIRROR_COUNTRIES" ]; then
-								cecho "[DRY-RUN] Would optimize mirror list with pacman-mirrors:" cyan
-								cecho "[DRY-RUN]   Countries: $MIRROR_COUNTRIES" cyan
-								cecho "[DRY-RUN]   Method: fasttrack" cyan
-							else
-								cecho "[DRY-RUN] Would optimize mirror list with pacman-mirrors (auto-detect location)" cyan
-								cecho "[DRY-RUN]   Method: fasttrack" cyan
-							fi
-						else
-							if [ -n "$MIRROR_COUNTRIES" ]; then
-								cecho "[INFO] Optimizing mirror list with pacman-mirrors (countries: $MIRROR_COUNTRIES)..." cyan
-								$PACMANMIRRORSBIN --country "$MIRROR_COUNTRIES" --fasttrack || Warn_Handler
-							else
-								cecho "[INFO] Optimizing mirror list with pacman-mirrors (auto-detecting location)..." cyan
-								$PACMANMIRRORSBIN --fasttrack || Warn_Handler
-							fi
-							cecho "[INFO] Syncing after pacman-mirrors..." cyan
-							$PACMANBIN -Syy || Warn_Handler
-						fi
+	local -a args=()
+	REFLECTORBIN="$(command -v reflector 2>/dev/null || true)"
+	PACMANMIRRORSBIN="$(command -v pacman-mirrors 2>/dev/null || true)"
+
+	if [ -x "$REFLECTORBIN" ]; then
+		args=(--protocol https --latest "$REFLECTOR_COUNT" --sort rate)
+		if [ -n "$MIRROR_COUNTRIES" ]; then
+			args+=(--country "$MIRROR_COUNTRIES")
 		fi
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would optimize mirror list with reflector:" cyan
+			cecho "[DRY-RUN]   Countries: ${MIRROR_COUNTRIES:-all}" cyan
+			cecho "[DRY-RUN]   Count: $REFLECTOR_COUNT mirrors, HTTPS, sorted by rate" cyan
+			return 0
+		fi
+		if [ -z "$MIRROR_COUNTRIES" ]; then
+			cecho "[WARNING] MIRROR_COUNTRIES unset for reflector, using all available mirrors..." boldyellow
+		fi
+		cecho "[INFO] Optimizing mirror list with reflector (countries: ${MIRROR_COUNTRIES:-all}, count: $REFLECTOR_COUNT)..." cyan
+		# Write to a temp file and only install a list that has servers in it:
+		# an empty mirrorlist breaks every later pacman command.
+		MIRROR_TMP=$(mktemp "${MIRRORLIST%/*}/.mirrorlist.XXXXXX")
+		if "$REFLECTORBIN" "${args[@]}" --save "$MIRROR_TMP" \
+			&& grep -q '^[[:space:]]*Server[[:space:]]*=' "$MIRROR_TMP"; then
+			if [ -f "$MIRRORLIST" ]; then
+				cp -p "$MIRRORLIST" "${MIRRORLIST}.bak"
+			fi
+			chmod 644 "$MIRROR_TMP"
+			mv -f "$MIRROR_TMP" "$MIRRORLIST"
+			MIRROR_TMP=""
+			MIRRORS_CHANGED=true
+			cecho "[INFO] Mirror list updated (previous list saved to ${MIRRORLIST}.bak)." cyan
+		else
+			rm -f "$MIRROR_TMP"
+			MIRROR_TMP=""
+			cecho "[WARNING] reflector produced no usable mirrors; keeping the current mirror list." boldyellow
+		fi
+	elif [ -x "$PACMANMIRRORSBIN" ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would optimize mirror list with pacman-mirrors (fasttrack, countries: ${MIRROR_COUNTRIES:-auto-detect})" cyan
+			return 0
+		fi
+		if [ -n "$MIRROR_COUNTRIES" ]; then
+			cecho "[INFO] Optimizing mirror list with pacman-mirrors (countries: $MIRROR_COUNTRIES)..." cyan
+			"$PACMANMIRRORSBIN" --country "$MIRROR_COUNTRIES" --fasttrack || Warn_Handler
+		else
+			cecho "[INFO] Optimizing mirror list with pacman-mirrors (auto-detecting location)..." cyan
+			"$PACMANMIRRORSBIN" --fasttrack || Warn_Handler
+		fi
+		# The forced database refresh (-Syy) happens in the system update, never
+		# on its own: a sync without the upgrade is a partial-upgrade setup.
+		MIRRORS_CHANGED=true
+	else
+		cecho "[WARNING] Neither reflector nor pacman-mirrors is installed, skipping mirror optimization." boldyellow
 	fi
 }
 
 Check_Arch_News() {
 	CURRENT_STEP="checking Arch news"
-	if [ "$ENABLE_NEWS_CHECK" = "true" ] && [ -n "$CURLBIN" ]; then
-		cecho "[INFO] Fetching latest Arch news..." cyan
-		$CURLBIN -s "https://archlinux.org/feeds/news/" |
-			grep -o "<title>[^<]*</title>" |
-			grep -v "Arch Linux: Recent news updates" |
-			sed 's/<title>\(.*\)<\/title>/\1/' |
-			sed '
-					s/&gt;/>/g
-					s/&lt;/</g
-					s/&amp;/\&/g
-					s/&quot;/"/g
-					s/&#39;/'"'"'/g
-					s/&apos;/'"'"'/g
-					s/&nbsp;/ /g
-					s/&copy;/©/g
-					s/&reg;/®/g
-					s/&trade;/™/g
-					s/&mdash;/—/g
-					s/&ndash;/–/g
-					s/&hellip;/…/g
-					' |
-						head -n 5 |
-						nl -w2 -s ". " || Warn_Handler
+	local feed
+	cecho "[INFO] Fetching latest Arch news..." cyan
+	if ! feed=$("$CURLBIN" -fsS --max-time 30 "$NEWS_URL" 2>/dev/null); then
+		cecho "[WARNING] Could not fetch Arch news from $NEWS_URL." boldyellow
+		return 0
 	fi
+	printf '%s\n' "$feed" \
+		| grep -o "<title>[^<]*</title>" \
+		| grep -v "Arch Linux: Recent news updates" \
+		| sed 's/<title>\(.*\)<\/title>/\1/' \
+		| sed '
+			s/&gt;/>/g
+			s/&lt;/</g
+			s/&quot;/"/g
+			s/&#39;/'"'"'/g
+			s/&apos;/'"'"'/g
+			s/&nbsp;/ /g
+			s/&copy;/©/g
+			s/&reg;/®/g
+			s/&trade;/™/g
+			s/&mdash;/—/g
+			s/&ndash;/–/g
+			s/&hellip;/…/g
+			s/&amp;/\&/g
+			' \
+		| awk 'NR <= 5 { printf "%2d. %s\n", NR, $0 }' || cecho "[WARNING] Could not parse the Arch news feed." boldyellow
 }
 
 Update_System() {
 	CURRENT_STEP="updating system packages"
+	local rc=0 count
 	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Downloading latest package lists..." cyan
-		$PACMANBIN -Sy || Warn_Handler
 		cecho "[DRY-RUN] Checking for available updates..." cyan
-		# -Qu lists upgradable packages as "name oldver -> newver"; more useful than
-		# -Sup which outputs raw mirror URLs with no old-version information.
-		UPDATES=$($PACMANBIN -Qu 2>/dev/null || Bypass_Handler)
-		if [ -n "$UPDATES" ]; then
-			UPDATE_COUNT=$(echo "$UPDATES" | wc -l)
-			cecho "[DRY-RUN] Packages that would be upgraded ($UPDATE_COUNT total):" cyan
-			echo "$UPDATES" | head -n 15
-			if [ "$UPDATE_COUNT" -gt 15 ]; then
-				cecho "[DRY-RUN] ... and $((UPDATE_COUNT - 15)) more packages" cyan
+		if [ -x "$CHECKUPDATESBIN" ]; then
+			# checkupdates syncs a temporary copy of the databases, so the real
+			# ones are never refreshed without an upgrade (a partial-upgrade setup).
+			SYSTEM_UPDATES=$("$CHECKUPDATESBIN" 2>/dev/null) || rc=$?
+			if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+				cecho "[DRY-RUN] checkupdates failed (exit code $rc); can't list pending updates." yellow
+				return 0
+			fi
+		else
+			cecho "[DRY-RUN] checkupdates (pacman-contrib) not installed; listing updates known to the" yellow
+			cecho "[DRY-RUN] local package database, which may be out of date." yellow
+			SYSTEM_UPDATES=$("$PACMANBIN" -Qu 2>/dev/null) || SYSTEM_UPDATES=""
+		fi
+		if [ -n "$SYSTEM_UPDATES" ]; then
+			count=$(printf '%s\n' "$SYSTEM_UPDATES" | awk 'END { print NR }')
+			cecho "[DRY-RUN] Packages that would be upgraded ($count total):" cyan
+			printf '%s\n' "$SYSTEM_UPDATES" | awk 'NR <= 15'
+			if [ "$count" -gt 15 ]; then
+				cecho "[DRY-RUN] ... and $((count - 15)) more packages" cyan
 			fi
 		else
 			cecho "[DRY-RUN] System is already up to date" cyan
 		fi
+		return 0
+	fi
+
+	if [ "$MIRRORS_CHANGED" = "true" ]; then
+		# New mirrors may be behind the old ones; force a full database refresh.
+		cecho "[INFO] Mirror list changed, forcing a full database refresh..." cyan
+		"$PACMANBIN" -Syyu "${PAC_UNATTENDED[@]}" || rc=$?
 	else
 		cecho "[INFO] Updating package database and system..." cyan
-		$PACMANBIN -Syu $PAC_OPTS || Warn_Handler
+		"$PACMANBIN" -Syu "${PAC_UNATTENDED[@]}" || rc=$?
+	fi
+	if [ "$rc" -ne 0 ]; then
+		SYSTEM_UPDATE_FAILED=true
+		cecho "[WARNING] System update failed (exit code $rc); package removal steps will be skipped." boldyellow
 	fi
 }
 
 Update_AUR() {
 	CURRENT_STEP="updating AUR packages"
-	if [ "$ENABLE_AUR_UPDATE" = "true" ] && [ -n "$AURHELPERBIN" ]; then
-		# Skip AUR updates in non-interactive mode
-		if [ "$INTERACTIVE" = "false" ] && [ "$DRY_RUN" = "false" ]; then
-			cecho "[WARNING] AUR updates are not supported in non-interactive mode, skipping..." boldyellow
-			return
-		fi
-		# Use AUR_USER if set, otherwise fall back to SUDO_USER
-		local aur_user="${AUR_USER:-$SUDO_USER}"
-		if [ -z "$aur_user" ]; then
-			cecho "[ERROR] No user specified for AUR updates (set AUR_USER or run as sudo)" red
-			Warn_Handler
-			return
-		fi
-		if ! id "$aur_user" >/dev/null 2>&1; then
-			cecho "[ERROR] User $aur_user does not exist" red
-			Warn_Handler
-			return
-		fi
+	local helper_name rc=0 updates count
+	if [ ! -x "$AURHELPERBIN" ]; then
+		cecho "[INFO] No AUR helper (yay or paru) found, skipping. Install one with --install-yay-bin or --install-paru-bin." cyan
+		return 0
+	fi
+	if [ "$INTERACTIVE" = "false" ] && [ "$DRY_RUN" = "false" ]; then
+		cecho "[WARNING] AUR updates are not supported in non-interactive mode, skipping..." boldyellow
+		return 0
+	fi
+	if ! Resolve_AUR_User; then
+		Warn_Handler
+		return 0
+	fi
+	helper_name="${AURHELPERBIN##*/}"
 
-		local aur_helper_name
-		aur_helper_name=$(basename "$AURHELPERBIN")
-
-		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] Checking for AUR updates as $aur_user..." cyan
-			# Both yay and paru support checking for updates
-			AUR_UPDATES=$(runuser -u "$aur_user" -- $AURHELPERBIN -Qua 2>/dev/null || Bypass_Handler)
-			if [ -n "$AUR_UPDATES" ]; then
-				UPDATE_COUNT=$(echo "$AUR_UPDATES" | wc -l)
-				cecho "[DRY-RUN] AUR packages that would be upgraded ($UPDATE_COUNT total):" cyan
-				echo "$AUR_UPDATES" | head -n 10
-				if [ "$UPDATE_COUNT" -gt 10 ]; then
-					cecho "[DRY-RUN] ... and $((UPDATE_COUNT - 10)) more packages" cyan
-				fi
-			else
-				cecho "[DRY-RUN] No AUR updates available" cyan
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Checking for AUR updates as $AUR_RUN_USER..." cyan
+		updates=$(runuser -u "$AUR_RUN_USER" -- "$AURHELPERBIN" -Qua 2>/dev/null) || updates=""
+		if [ -n "$updates" ]; then
+			count=$(printf '%s\n' "$updates" | awk 'END { print NR }')
+			cecho "[DRY-RUN] AUR packages that would be upgraded ($count total):" cyan
+			printf '%s\n' "$updates" | awk 'NR <= 10'
+			if [ "$count" -gt 10 ]; then
+				cecho "[DRY-RUN] ... and $((count - 10)) more packages" cyan
 			fi
 		else
-			# paru/yay run as the normal user but call 'sudo pacman' internally to
-			# install built packages. Write a temporary NOPASSWD sudoers drop-in
-			# scoped only to pacman, valid only for the duration of this function,
-			# then remove it immediately via a RETURN trap.
-			local sudoers_drop="/etc/sudoers.d/99-pac-up-aur-$$"
-			echo "$aur_user ALL=(root) NOPASSWD: /usr/bin/pacman" > "$sudoers_drop"
-			chmod 440 "$sudoers_drop"
-			trap 'rm -f "$sudoers_drop"' RETURN
-
-			cecho "[INFO] Using $aur_helper_name as $aur_user..." cyan
-			if ! runuser -u "$aur_user" -- $AURHELPERBIN -Syu; then
-				cecho "[WARNING] $aur_helper_name failed (exit code: $?)." boldyellow
-				cecho "[INFO] If $aur_helper_name itself is broken or needs rebuilding, recover manually:" cyan
-				cecho "       su -l $aur_user" cyan
-				cecho "       git clone https://aur.archlinux.org/${aur_helper_name}.git /tmp/${aur_helper_name}" cyan
-				cecho "       cd /tmp/${aur_helper_name} && makepkg -si" cyan
-			fi
+			cecho "[DRY-RUN] No AUR updates available" cyan
 		fi
+		return 0
+	fi
+
+	if ! Sudoers_Grant "$AUR_RUN_USER"; then
+		Warn_Handler
+		return 0
+	fi
+	cecho "[INFO] Using $helper_name as $AUR_RUN_USER..." cyan
+	# -Sua: AUR packages only; the repo upgrade already ran above.
+	runuser -u "$AUR_RUN_USER" -- "$AURHELPERBIN" -Sua || rc=$?
+	Sudoers_Revoke
+	if [ "$rc" -ne 0 ]; then
+		cecho "[WARNING] $helper_name failed (exit code: $rc)." boldyellow
+		cecho "[INFO] If $helper_name itself is broken or needs rebuilding, run: pac-up --reinstall-${helper_name}" cyan
+	fi
+}
+
+# Lists .pacnew/.pacsave/.pacorig files waiting to be merged.
+Pacnew_Report() {
+	CURRENT_STEP="checking for .pacnew files"
+	local files count
+	if [ -x "$PACDIFFBIN" ]; then
+		files=$("$PACDIFFBIN" -o 2>/dev/null) || files=""
 	else
-		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] AUR updates disabled or no AUR helper found" cyan
-		else
-			cecho "[INFO] AUR updates disabled or no AUR helper found, skipping..." cyan
-		fi
+		files=$(find /etc \( -name '*.pacnew' -o -name '*.pacsave' -o -name '*.pacorig' \) 2>/dev/null | LC_ALL=C sort) || files=""
+	fi
+	if [ -z "$files" ]; then
+		cecho "[INFO] No .pacnew or .pacsave files to merge." cyan
+		return 0
+	fi
+	count=$(printf '%s\n' "$files" | awk 'END { print NR }')
+	cecho "[NOTICE] $count config file(s) waiting to be merged:" boldyellow
+	while IFS= read -r line; do
+		cecho "[NOTICE]   $line" boldyellow
+	done < <(printf '%s\n' "$files" | awk 'NR <= 20')
+	if [ "$count" -gt 20 ]; then
+		cecho "[NOTICE]   ... and $((count - 20)) more" boldyellow
+	fi
+	if [ -x "$PACDIFFBIN" ]; then
+		cecho "[INFO] Review and merge them with: pacdiff" cyan
+	else
+		cecho "[INFO] Review and merge them by hand (pacdiff from pacman-contrib can help)." cyan
 	fi
 }
 
 Clean_Cache() {
 	CURRENT_STEP="cleaning package cache"
+	local -a stale_dirs=()
+	local d result cache_size
 
-	# Clean up stale partial-download directories left by interrupted pacman downloads.
-	# pacman stages downloads in /var/cache/pacman/pkg/download-<random>/ and normally
-	# removes them on completion; interrupted runs leave them behind.
-	local stale_dirs
-	mapfile -t stale_dirs < <(find /var/cache/pacman/pkg -maxdepth 1 -mindepth 1 -type d -name "download-*" 2>/dev/null)
+	# Stale partial-download directories from interrupted pacman downloads.
+	# Never touch them while a package manager holds the database lock.
+	mapfile -t stale_dirs < <(find "$CACHEDIR" -maxdepth 1 -mindepth 1 -type d -name "download-*" 2>/dev/null || true)
 	if [ "${#stale_dirs[@]}" -gt 0 ]; then
-		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] Found ${#stale_dirs[@]} stale partial-download director$([ "${#stale_dirs[@]}" -eq 1 ] && echo "y" || echo "ies") that would be removed:" cyan
+		if [ -e "$DBPATH/db.lck" ]; then
+			cecho "[INFO] Package database is locked; leaving partial downloads in $CACHEDIR alone." cyan
+		elif [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would remove ${#stale_dirs[@]} stale partial-download director$([ "${#stale_dirs[@]}" -eq 1 ] && echo "y" || echo "ies"):" cyan
 			for d in "${stale_dirs[@]}"; do
-				cecho "[DRY-RUN]   - $(basename "$d")" cyan
+				cecho "[DRY-RUN]   - ${d##*/}" cyan
 			done
 		else
 			cecho "[INFO] Removing ${#stale_dirs[@]} stale partial-download director$([ "${#stale_dirs[@]}" -eq 1 ] && echo "y" || echo "ies")..." cyan
 			for d in "${stale_dirs[@]}"; do
-				rm -rf "$d" || {
-					cecho "[WARNING] Failed to remove stale download directory: $d" boldyellow
-									Warn_Handler
-								}
-							done
+				rm -rf "$d" || cecho "[WARNING] Failed to remove stale download directory: $d" boldyellow
+			done
 		fi
 	fi
 
 	if [ "$DRY_RUN" = "true" ]; then
-		# Calculate cache size
-		CACHE_SIZE=$(du -sh /var/cache/pacman/pkg 2>/dev/null | awk '{print $1}' || echo "unknown")
-		cecho "[DRY-RUN] Current package cache size: $CACHE_SIZE" cyan
-		if [ -n "$PACCACHEBIN" ]; then
-			cecho "[DRY-RUN] Would keep last 3 versions of cached packages (paccache -r)" cyan
+		cache_size=$(du -sh "$CACHEDIR" 2>/dev/null | awk '{ print $1 }') || cache_size="unknown"
+		cecho "[DRY-RUN] Current package cache size: ${cache_size:-unknown}" cyan
+		if [ -x "$PACCACHEBIN" ]; then
+			result=$("$PACCACHEBIN" -d 2>/dev/null | awk 'NF { line = $0 } END { sub(/^==> /, "", line); print line }') || result=""
+			cecho "[DRY-RUN] Would keep the last 3 versions of each package (paccache -r)${result:+: $result}" cyan
 		else
 			cecho "[DRY-RUN] Would remove all untracked package files (pacman -Sc)" cyan
 		fi
 	else
-		if [ -n "$PACCACHEBIN" ]; then
+		if [ -x "$PACCACHEBIN" ]; then
 			cecho "[INFO] Keeping last 3 versions of cached packages..." cyan
-			$PACCACHEBIN -r || Warn_Handler
+			"$PACCACHEBIN" -r || Warn_Handler
 		else
 			cecho "[INFO] Removing all untracked package files (paccache not available)..." cyan
-			$PACMANBIN -Sc $PAC_OPTS || Warn_Handler
+			"$PACMANBIN" -Sc "${PAC_UNATTENDED[@]}" || Warn_Handler
 		fi
 	fi
 }
@@ -644,76 +958,63 @@ Clean_Cache() {
 Clean_AUR_Cache() {
 	CURRENT_STEP="cleaning AUR helper cache"
 
-	# Determine which user owns the AUR cache directories.
-	# Mirrors the same resolution logic used by Update_AUR().
-	local aur_user="${AUR_USER:-$SUDO_USER}"
-	if [ -z "$aur_user" ]; then
-		cecho "[INFO] Cannot determine AUR user for cache cleanup, skipping." cyan
-		return 0
-	fi
-	if ! id "$aur_user" >/dev/null 2>&1; then
-		cecho "[WARNING] AUR user '$aur_user' does not exist, skipping AUR cache clean." boldyellow
+	# Same user resolution as Update_AUR(), but quietly: no user, no cleanup.
+	local aur_user="${AUR_USER:-${SUDO_USER:-}}"
+	if [ -z "$aur_user" ] || ! id "$aur_user" >/dev/null 2>&1; then
+		cecho "[INFO] No AUR user known for this run, skipping AUR cache cleanup." cyan
 		return 0
 	fi
 
 	local user_home
-	user_home=$(getent passwd "$aur_user" | cut -d: -f6)
+	user_home=$(getent passwd "$aur_user" | cut -d: -f6) || user_home=""
 	if [ -z "$user_home" ]; then
 		cecho "[WARNING] Could not determine home directory for '$aur_user', skipping AUR cache clean." boldyellow
 		return 0
 	fi
 
-	# Track whether we found anything to report on
-	local found_any=false
-
+	local found_any=false helper helper_bin cache_dir cache_size paru_label subdir target
 	# yay honours --noconfirm for -Sc and is driven via its own command.
 	# paru reads its -Sc confirmation prompts from /dev/tty, bypassing stdin,
 	# so it cannot be driven non-interactively; its cache dirs are removed directly.
-	local helper helper_bin cache_dir cache_size
 	for helper in yay paru; do
 		cache_dir="${user_home}/.cache/${helper}"
-
-		# Silently skip if neither the binary nor the cache directory exists
-		[ -d "$cache_dir" ] || continue
-
+		if [ ! -d "$cache_dir" ]; then
+			continue
+		fi
 		found_any=true
-		cache_size=$(du -sh "$cache_dir" 2>/dev/null | awk '{print $1}' || echo "unknown")
+		cache_size=$(du -sh "$cache_dir" 2>/dev/null | awk '{ print $1 }') || cache_size="unknown"
 		helper_bin=$(command -v "$helper" 2>/dev/null || true)
 
 		if [ -n "$helper_bin" ] && [ "$helper" = "yay" ]; then
-			# yay: let it clean its own cache via -Sc --aur, which restricts
-			# scope to ~/.cache/yay/ and avoids re-cleaning the pacman cache
-			# that paccache already handled. --noconfirm is honoured here.
+			# -Sc --aur limits yay to ~/.cache/yay; paccache already handled pacman's cache.
 			if [ "$DRY_RUN" = "true" ]; then
 				cecho "[DRY-RUN] Found yay cache: $cache_dir ($cache_size)" cyan
 				cecho "[DRY-RUN] Would run: runuser -u $aur_user -- $helper_bin -Sc --aur --noconfirm" cyan
 			else
 				cecho "[INFO] Cleaning yay cache ($cache_size) as $aur_user..." cyan
-				runuser -u "$aur_user" -- "$helper_bin" -Sc --aur --noconfirm || Warn_Handler
+				runuser -u "$aur_user" -- "$helper_bin" -Sc --aur --noconfirm </dev/null || Warn_Handler
 			fi
 		elif [ "$helper" = "paru" ]; then
-			# paru: remove known cache subdirectories directly regardless of
-			# whether the binary is present. 'clone' holds AUR build trees;
-			# 'diff' holds saved PKGBUILD diffs. Both are safe to wipe.
-			local paru_label
-			[ -n "$helper_bin" ] && paru_label="paru" || paru_label="paru (orphaned)"
+			# 'clone' holds AUR build trees; 'diff' holds saved PKGBUILD diffs.
+			if [ -n "$helper_bin" ]; then paru_label="paru"; else paru_label="paru (orphaned)"; fi
 			if [ "$DRY_RUN" = "true" ]; then
 				cecho "[DRY-RUN] Found ${paru_label} cache: $cache_dir ($cache_size)" cyan
 				for subdir in clone diff; do
-					[ -d "${cache_dir}/${subdir}" ] && \
+					if [ -d "${cache_dir}/${subdir}" ]; then
 						cecho "[DRY-RUN] Would remove contents of: ${cache_dir}/${subdir}" cyan
-					done
-				else
-					cecho "[INFO] Cleaning ${paru_label} cache ($cache_size)..." cyan
-					for subdir in clone diff; do
-						local target="${cache_dir}/${subdir}"
-						if [ -d "$target" ]; then
-							runuser -u "$aur_user" -- find "$target" -mindepth 1 -delete || Warn_Handler
-						fi
-					done
+					fi
+				done
+			else
+				cecho "[INFO] Cleaning ${paru_label} cache ($cache_size)..." cyan
+				for subdir in clone diff; do
+					target="${cache_dir}/${subdir}"
+					if [ -d "$target" ]; then
+						runuser -u "$aur_user" -- find "$target" -mindepth 1 -delete || Warn_Handler
+					fi
+				done
 			fi
 		else
-			# Some other helper binary is absent and left an orphaned cache
+			# yay's binary is gone but its cache was left behind
 			if [ "$DRY_RUN" = "true" ]; then
 				cecho "[DRY-RUN] Found orphaned ${helper} cache (binary absent): $cache_dir ($cache_size)" cyan
 				cecho "[DRY-RUN] Would remove: $cache_dir" cyan
@@ -735,150 +1036,264 @@ Clean_AUR_Cache() {
 
 Clean_Orphans() {
 	CURRENT_STEP="removing orphaned packages"
-	ORPHANS=$($PACMANBIN -Qtdq 2>/dev/null || Bypass_Handler)
-	if [ -n "$ORPHANS" ]; then
-		if [ "$DRY_RUN" = "true" ]; then
-			ORPHAN_COUNT=$(echo "$ORPHANS" | wc -l)
-			cecho "[DRY-RUN] Orphaned packages that would be removed ($ORPHAN_COUNT total):" cyan
-			echo "$ORPHANS" | head -n 10 | sed 's/^/[DRY-RUN]   - /' | xargs -I {} cecho "{}" cyan
-			if [ "$ORPHAN_COUNT" -gt 10 ]; then
-				cecho "[DRY-RUN] ... and $((ORPHAN_COUNT - 10)) more packages" cyan
-			fi
-		else
-			cecho "[INFO] Removing orphaned packages..." cyan
-			$PACMANBIN -Rns $PAC_OPTS $ORPHANS || Warn_Handler
-		fi
-	else
+	local -a orphans=()
+	local pkg rc=0
+	mapfile -t orphans < <("$PACMANBIN" -Qtdq 2>/dev/null || true)
+	if [ "${#orphans[@]}" -eq 0 ]; then
 		if [ "$DRY_RUN" = "true" ]; then
 			cecho "[DRY-RUN] No orphaned packages found" cyan
 		else
 			cecho "[INFO] No orphaned packages found." cyan
 		fi
-	fi
-}
-
-Kernel_Cleanup() {
-	CURRENT_STEP="cleaning old kernels"
-	CURRENT_KERNEL=$(uname -r)
-	INSTALLED_KERNELS=$($PACMANBIN -Q | grep -E "^linux(-[a-z0-9]+)?($|-headers)" | awk '{print $1}')
-	PREVIOUS_KERNEL=$(echo "$INSTALLED_KERNELS" | grep -v "$CURRENT_KERNEL" | grep -v "-headers" | sort -V | tail -n 1)
-	TO_REMOVE=$(echo "$INSTALLED_KERNELS" | grep -v "$CURRENT_KERNEL" | grep -v "$PREVIOUS_KERNEL" | tr '\n' ' ')
-
-	if [ -n "$TO_REMOVE" ]; then
-		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] Current running kernel: $CURRENT_KERNEL" cyan
-			[ -n "$PREVIOUS_KERNEL" ] && cecho "[DRY-RUN] Would keep previous kernel: $PREVIOUS_KERNEL" cyan
-			cecho "[DRY-RUN] Old kernels that would be removed:" cyan
-			for pkg in $TO_REMOVE; do
-				cecho "[DRY-RUN]   - $pkg" cyan
-			done
-		else
-			cecho "[INFO] Removing old kernels: $TO_REMOVE" cyan
-			$PACMANBIN -Rns $PAC_OPTS $TO_REMOVE || Warn_Handler
-		fi
-	else
-		if [ "$DRY_RUN" = "true" ]; then
-			cecho "[DRY-RUN] No old kernels to remove" cyan
-		else
-			cecho "[INFO] No old kernels to remove." cyan
-		fi
-	fi
-}
-
-Reinstall_AUR_Helper() {
-	CURRENT_STEP="reinstalling AUR helper"
-	local helper="$1"
-
-	# Resolve the non-root user who will run makepkg
-	local aur_user="${AUR_USER:-$SUDO_USER}"
-	if [ -z "$aur_user" ]; then
-		cecho "[ERROR] Cannot determine AUR user. Set AUR_USER in /etc/pac-up.conf or invoke via sudo." red
-		Error_Handler
-	fi
-	if ! id "$aur_user" >/dev/null 2>&1; then
-		cecho "[ERROR] User '$aur_user' does not exist." red
-		Error_Handler
-	fi
-
-	local user_home
-	user_home=$(getent passwd "$aur_user" | cut -d: -f6)
-	if [ -z "$user_home" ]; then
-		cecho "[ERROR] Could not determine home directory for '$aur_user'." red
-		Error_Handler
-	fi
-
-	# Verify git is available (required to clone the AUR repo)
-	if ! command -v git >/dev/null 2>&1; then
-		cecho "[ERROR] git is not installed. Install it with: pacman -S git" red
-		Error_Handler
-	fi
-
-	# Warn if the build toolchain is missing. It will be pulled in automatically
-	# by makepkg -s, but it can be a large unexpected download if absent.
-	# yay is written in Go; paru is written in Rust.
-	local build_dep
-	[ "$helper" = "yay" ] && build_dep="go" || build_dep="rust"
-	if ! $PACMANBIN -Qq "$build_dep" >/dev/null 2>&1; then
-		cecho "[WARNING] Build dependency '$build_dep' is not currently installed." boldyellow
-		cecho "[INFO] makepkg will pull it in automatically via --syncdeps, but" cyan
-		cecho "[INFO] this may download several hundred MB of additional packages." cyan
-		if [ "$INTERACTIVE" = "true" ] && [ "$DRY_RUN" = "false" ]; then
-			read -r -p "==> Continue anyway? [Y/n] " REPLY
-			case "$REPLY" in
-				[nN]|[nN][oO]) echo; cecho "[INFO] Aborted by user." cyan; exit 0 ;;
-			esac
-		fi
-	fi
-
-	local aur_url="https://aur.archlinux.org/${helper}.git"
-
-	if [ "$DRY_RUN" = "true" ]; then
-		cecho "[DRY-RUN] Would reinstall $helper as $aur_user from AUR:" cyan
-		cecho "[DRY-RUN]   git clone $aur_url /tmp/${helper}-reinstall-<pid>" cyan
-		cecho "[DRY-RUN]   cd /tmp/${helper}-reinstall-<pid> && makepkg -si --noconfirm" cyan
-		cecho "[DRY-RUN]   rm -rf /tmp/${helper}-reinstall-<pid>" cyan
 		return 0
 	fi
 
-	# Create a temp build directory owned by the AUR user
-	local tmp_dir
-	tmp_dir=$(mktemp -d "/tmp/${helper}-reinstall-XXXXXX")
-	chown "$aur_user": "$tmp_dir"
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Orphaned packages (${#orphans[@]} total):" cyan
+		for pkg in "${orphans[@]:0:20}"; do
+			cecho "[DRY-RUN]   - $pkg" cyan
+		done
+		if [ "${#orphans[@]}" -gt 20 ]; then
+			cecho "[DRY-RUN] ... and $(( ${#orphans[@]} - 20 )) more packages" cyan
+		fi
+		if [ "$INTERACTIVE" = "false" ] && [ "$ORPHAN_REMOVE_UNATTENDED" != "true" ]; then
+			cecho "[DRY-RUN] An unattended run would only list these (ORPHAN_REMOVE_UNATTENDED=false)" cyan
+		else
+			cecho "[DRY-RUN] Would remove them with: pacman -Rns" cyan
+		fi
+		return 0
+	fi
 
-	# Sudoers drop-in so makepkg can call 'sudo pacman' to install the built package.
-	# Scoped to pacman only; removed on function return (or exit via Error_Handler).
-	local sudoers_drop="/etc/sudoers.d/99-pac-up-aur-$$"
-	echo "$aur_user ALL=(root) NOPASSWD: /usr/bin/pacman" > "$sudoers_drop"
-	chmod 440 "$sudoers_drop"
-	trap 'rm -f "$sudoers_drop"; rm -rf "$tmp_dir"' RETURN
+	if [ "$SYSTEM_UPDATE_FAILED" = "true" ]; then
+		cecho "[WARNING] Skipping orphan removal because the system update failed." boldyellow
+		return 0
+	fi
 
-	cecho "[INFO] Cloning ${helper} from AUR into $tmp_dir..." cyan
-	if ! runuser -u "$aur_user" -- git clone "$aur_url" "$tmp_dir"; then
-		cecho "[ERROR] Failed to clone ${helper} from AUR." red
+	if [ "$INTERACTIVE" = "true" ]; then
+		cecho "[INFO] Look over this list before confirming: anything you use directly can be kept" cyan
+		cecho "[INFO] with 'pacman -D --asexplicit <pkg>' (then re-run)." cyan
+		"$PACMANBIN" -Rns "${orphans[@]}" || cecho "[INFO] Orphaned packages were not removed." cyan
+	elif [ "$ORPHAN_REMOVE_UNATTENDED" = "true" ]; then
+		cecho "[INFO] Removing ${#orphans[@]} orphaned package(s): ${orphans[*]}" cyan
+		"$PACMANBIN" -Rns "${PAC_UNATTENDED[@]}" "${orphans[@]}" || rc=$?
+		if [ "$rc" -ne 0 ]; then
+			Warn_Handler
+		fi
+	else
+		cecho "[INFO] Orphaned packages (not removed in unattended runs; set ORPHAN_REMOVE_UNATTENDED=true to allow):" cyan
+		for pkg in "${orphans[@]}"; do
+			cecho "[INFO]   - $pkg" cyan
+		done
+		cecho "[INFO] Review and remove them with: pacman -Rns \$(pacman -Qtdq)" cyan
+	fi
+}
+
+# Arch kernels are upgraded in place (linux, linux-lts, ...), so there are no
+# old kernel packages to purge. What can pile up are module directories left
+# behind by kernels that are gone: depmod indexes, DKMS builds. Only those are
+# removed: unowned, not the running kernel, and holding no kernel image or
+# in-tree module tree (which would mean a self-built kernel).
+Kernel_Cleanup() {
+	CURRENT_STEP="removing leftovers of removed kernels"
+	local running d rel size
+	local -a leftovers=()
+	running=$(uname -r)
+	for d in "$MODULES_DIR"/*/; do
+		d="${d%/}"
+		rel="${d##*/}"
+		if [ ! -d "$d" ] || [ "$rel" = "$running" ]; then
+			continue
+		fi
+		if "$PACMANBIN" -Qqo "$d" >/dev/null 2>&1; then
+			continue
+		fi
+		if [ -e "$d/vmlinuz" ] || [ -d "$d/kernel" ]; then
+			continue
+		fi
+		leftovers+=("$d")
+	done
+
+	if [ "${#leftovers[@]}" -eq 0 ]; then
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] No leftovers from removed kernels" cyan
+		else
+			cecho "[INFO] No leftovers from removed kernels." cyan
+		fi
+		return 0
+	fi
+	for d in "${leftovers[@]}"; do
+		size=$(du -sh "$d" 2>/dev/null | awk '{ print $1 }') || size="?"
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN] Would remove leftover module directory: $d (${size:-?})" cyan
+		else
+			cecho "[INFO] Removing leftover module directory: $d (${size:-?})" cyan
+			rm -rf "$d" || Warn_Handler
+		fi
+	done
+}
+
+# True if the running kernel is no longer installed: its module directory is
+# gone, or (with kernel-modules-hook) only an unowned copy of it remains.
+Reboot_Required() {
+	local kdir
+	kdir="$MODULES_DIR/$(uname -r)"
+	if [ ! -d "$kdir" ]; then
+		return 0
+	fi
+	if [ -e "$kdir/vmlinuz" ] && ! "$PACMANBIN" -Qqo "$kdir/vmlinuz" >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+Reboot_Check() {
+	CURRENT_STEP="checking whether a reboot is needed"
+	local pkgbase=""
+	if [ "$DRY_RUN" = "true" ]; then
+		if Reboot_Required; then
+			cecho "[DRY-RUN] Reboot pending: the running kernel ($(uname -r)) is no longer installed." boldyellow
+			return 0
+		fi
+		if [ -r "$MODULES_DIR/$(uname -r)/pkgbase" ]; then
+			pkgbase=$(< "$MODULES_DIR/$(uname -r)/pkgbase")
+		fi
+		if [ -n "$pkgbase" ] && [[ $'\n'"$SYSTEM_UPDATES" == *$'\n'"$pkgbase "* ]]; then
+			cecho "[DRY-RUN] $pkgbase has an update pending; a reboot would be needed afterwards." boldyellow
+		fi
+		return 0
+	fi
+	if Reboot_Required; then
+		Print_Header "Reboot required" boldyellow
+		cecho "[NOTICE] The running kernel ($(uname -r)) has been upgraded or removed." boldyellow
+		cecho "[NOTICE] Reboot to start the new kernel; until then, loading kernel modules may fail." boldyellow
+	fi
+}
+
+## AUR HELPER (RE)INSTALL ##
+# Installs dependencies as root, builds as the AUR user, installs the result as
+# root. No sudo involved, so no temporary sudoers grant is needed.
+Reinstall_AUR_Helper() {
+	CURRENT_STEP="reinstalling AUR helper $1"
+	local helper="$1" family src pkgfile other arch
+	local -a deps=() pkgs=() others=()
+	family="${helper%-bin}"
+
+	Resolve_AUR_User || Error_Handler
+	local aur_url="${AUR_GIT_BASE}/${helper}.git"
+
+	if [ "$DRY_RUN" = "true" ]; then
+		cecho "[DRY-RUN] Would clone $aur_url as $AUR_RUN_USER" cyan
+		cecho "[DRY-RUN] Would install its dependencies and base-devel with pacman" cyan
+		cecho "[DRY-RUN] Would build it with makepkg as $AUR_RUN_USER, then install it with pacman -U" cyan
+		for other in "$family" "$family-bin" "$family-git"; do
+			if [ "$other" != "$helper" ] && "$PACMANBIN" -Qq "$other" >/dev/null 2>&1; then
+				cecho "[DRY-RUN] Would replace the installed $other" cyan
+			fi
+		done
+		return 0
+	fi
+
+	CURRENT_STEP="installing git and base-devel"
+	"$PACMANBIN" -S --needed "${PAC_UNATTENDED[@]}" git base-devel || Error_Handler
+
+	CURRENT_STEP="cloning $helper from the AUR"
+	REINSTALL_TMP=$(mktemp -d "/tmp/pac-up-${helper}.XXXXXX")
+	chown "$AUR_RUN_USER": "$REINSTALL_TMP"
+	src="$REINSTALL_TMP/src"
+	cecho "[INFO] Cloning ${helper} from the AUR..." cyan
+	runuser -u "$AUR_RUN_USER" -- git clone --depth 1 "$aur_url" "$src" || Error_Handler
+	if [ ! -f "$src/.SRCINFO" ]; then
+		cecho "[ERROR] $aur_url has no .SRCINFO (does the package exist?)." red
 		Error_Handler
 	fi
 
-	cecho "[INFO] Building and installing ${helper} as $aur_user..." cyan
-	if ! runuser -u "$aur_user" -- bash -c "cd '$tmp_dir' && makepkg -si --noconfirm"; then
-		cecho "[ERROR] makepkg failed for ${helper}. See output above for details." red
+	CURRENT_STEP="installing build dependencies for $helper"
+	arch=$(uname -m)
+	mapfile -t deps < <(sed -nE "s/^[[:space:]]*(make)?depends(_${arch})?[[:space:]]*=[[:space:]]*//p" "$src/.SRCINFO" \
+		| sed -E 's/[<>=].*//' | LC_ALL=C sort -u || true)
+	if [ "${#deps[@]}" -gt 0 ]; then
+		if [ "$helper" = "$family" ]; then
+			cecho "[INFO] Building $helper from source pulls in its toolchain; ${family}-bin skips that." cyan
+		fi
+		cecho "[INFO] Installing dependencies: ${deps[*]}" cyan
+		# --asdeps: build-only packages (go, rust) become orphans afterwards,
+		# so orphan cleanup can remove them.
+		"$PACMANBIN" -S --needed --asdeps "${PAC_UNATTENDED[@]}" "${deps[@]}" || Error_Handler
+	fi
+
+	CURRENT_STEP="building $helper"
+	cecho "[INFO] Building ${helper} as $AUR_RUN_USER..." cyan
+	# shellcheck disable=SC2016  # $1 expands in the inner shell
+	runuser -u "$AUR_RUN_USER" -- bash -c 'cd "$1" && makepkg --cleanbuild --force' _ "$src" </dev/null || Error_Handler
+	# shellcheck disable=SC2016
+	mapfile -t pkgs < <(runuser -u "$AUR_RUN_USER" -- bash -c 'cd "$1" && makepkg --packagelist' _ "$src" 2>/dev/null || true)
+	pkgfile=""
+	for other in "${pkgs[@]}"; do
+		if [[ "${other##*/}" != *-debug-* ]] && [ -f "$other" ]; then
+			pkgfile="$other"
+			break
+		fi
+	done
+	if [ -z "$pkgfile" ]; then
+		cecho "[ERROR] makepkg finished but no built package was found." red
 		Error_Handler
 	fi
 
-	cecho "[INFO] ${helper} reinstalled successfully." boldgreen
+	# yay, yay-bin and yay-git conflict with each other (same for paru); swap
+	# out whichever one is installed, only now that the build succeeded.
+	CURRENT_STEP="installing $helper"
+	for other in "$family" "$family-bin" "$family-git"; do
+		if [ "$other" != "$helper" ] && "$PACMANBIN" -Qq "$other" >/dev/null 2>&1; then
+			others+=("$other")
+		fi
+	done
+	if [ "${#others[@]}" -gt 0 ]; then
+		cecho "[INFO] Replacing ${others[*]} with $helper..." cyan
+		"$PACMANBIN" -Rdd "${PAC_UNATTENDED[@]}" "${others[@]}" || Error_Handler
+	fi
+	if ! "$PACMANBIN" -U "${PAC_UNATTENDED[@]}" "$pkgfile"; then
+		if [ "${#others[@]}" -gt 0 ]; then
+			cecho "[ERROR] ${others[*]} was removed but $helper failed to install; no AUR helper is installed now." red
+		fi
+		Error_Handler
+	fi
+	rm -rf "$REINSTALL_TMP"
+	REINSTALL_TMP=""
+	cecho "[INFO] ${helper} installed successfully." boldgreen
 }
 
 ## EXECUTION ##
+Init_Colors
 Set_BASH_Options
-Load_Config
 Parse_Arguments "$@"
+Require_Root
+Acquire_Lock
+Sweep_Stale_Sudoers
+
+if [ "$ACTION" = "install" ] || [ "$ACTION" = "reset-config" ]; then
+	# Don't source the config: a broken one is exactly what --reset-config fixes.
+	Apply_CLI_Overrides
+	case "$ACTION" in
+		install)      Install_Skeleton ;;
+		reset-config) Reset_Config ;;
+	esac
+	exit 0
+fi
+
+Load_Config
+Apply_CLI_Overrides
+Validate_Config
 Initialize_Logging
 Detect_Bin_Paths
+Setup_Unattended
 Sanity_Check
+Detect_Pacman_Paths
 Apply_Resource_Limits
 
 # Reinstall mode: perform the requested action and exit, bypassing normal maintenance.
-if [ -n "$REINSTALL_HELPER" ]; then
-	for helper in $REINSTALL_HELPER; do
+if [ "${#REINSTALL_HELPERS[@]}" -gt 0 ]; then
+	Check_Pacman_Lock
+	for helper in "${REINSTALL_HELPERS[@]}"; do
 		if [ "$DRY_RUN" = "true" ]; then
 			Print_Header "Reinstalling ${helper} (dry-run)..."
 		else
@@ -894,6 +1309,7 @@ fi
 if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ]; then
 	Print_Header "Exporting global variables..."
 	CURRENT_STEP="exporting global variables"
+	# shellcheck disable=SC2086  # word splitting is the point here
 	for CURRENT_EXPORT in ${EXPORT_VARS}; do
 		cecho "[INFO] Exporting: ${CURRENT_EXPORT}" cyan
 		export "${CURRENT_EXPORT?}"
@@ -903,58 +1319,56 @@ if [ -n "$EXPORT_VARS" ] || [ "$DRY_RUN" = "true" ]; then
 		cecho "[INFO] Exporting: IS_DRY_RUN=true (for hook scripts)" cyan
 	fi
 fi
-# Display dry-run banner if enabled
+
 if [ "$DRY_RUN" = "true" ]; then
 	echo
-	cecho "╔════════════════════════════════════════════════════════════════╗" boldblue
-	cecho "║                         DRY-RUN MODE                           ║" boldblue
-	cecho "║            No changes will be made to the system               ║" boldblue
-	cecho "╚════════════════════════════════════════════════════════════════╝" boldblue
+	Print_Header "DRY-RUN MODE: no changes will be made" boldcyan
 	echo
 fi
 
-PAC_OPTS=""
-[ "$INTERACTIVE" = "false" ] && PAC_OPTS="-y"
-
-[ "$ENABLE_HOOKS" = "true" ] && {
+if [ "$ENABLE_HOOKS" = "true" ]; then
 	Print_Header "Running pre-update scripts..."
 	Run_Hooks "pre"
-}
+fi
 
+Check_Pacman_Lock
 
-[ "$ENABLE_MIRROR_OPTIMIZATION" = "true" ] && {
+if [ "$ENABLE_MIRROR_OPTIMIZATION" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Checking mirror optimization..."
 	else
 		Print_Header "Optimizing mirror list..."
 	fi
 	Optimize_Mirrors
-}
+fi
 
-[ "$ENABLE_NEWS_CHECK" = "true" ] && {
+if [ "$ENABLE_NEWS_CHECK" = "true" ]; then
 	Print_Header "Checking Arch news..."
 	Check_Arch_News
-}
+fi
 
-[ "$ENABLE_SYSTEM_UPDATE" = "true" ] && {
+if [ "$ENABLE_SYSTEM_UPDATE" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Checking for system updates..."
 	else
 		Print_Header "Updating system packages..."
 	fi
 	Update_System
-}
+fi
 
-[ "$ENABLE_AUR_UPDATE" = "true" ] && {
+if [ "$ENABLE_AUR_UPDATE" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Checking for AUR updates..."
 	else
 		Print_Header "Updating AUR packages..."
 	fi
 	Update_AUR
-}
+fi
 
-[ "$ENABLE_CACHE_CLEAN" = "true" ] && {
+Print_Header "Checking for config files to merge..."
+Pacnew_Report
+
+if [ "$ENABLE_CACHE_CLEAN" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Checking cache size..."
 	else
@@ -962,31 +1376,32 @@ PAC_OPTS=""
 	fi
 	Clean_Cache
 	Clean_AUR_Cache
-}
+fi
 
-[ "$ENABLE_ORPHAN_CLEANUP" = "true" ] && {
+if [ "$ENABLE_ORPHAN_CLEANUP" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
 		Print_Header "Checking for orphaned packages..."
 	else
 		Print_Header "Removing orphaned packages..."
 	fi
 	Clean_Orphans
-}
+fi
 
-[ "$ENABLE_KERNEL_CLEANUP" = "true" ] && {
+if [ "$ENABLE_KERNEL_CLEANUP" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
-		Print_Header "Checking old kernels..."
+		Print_Header "Checking for old kernel leftovers..."
 	else
-		Print_Header "Cleaning old kernels..."
+		Print_Header "Cleaning up old kernel leftovers..."
 	fi
 	Kernel_Cleanup
-}
+fi
 
 if [ "$DRY_RUN" = "true" ]; then
 	Print_Header "Dry-run complete..."
 	cecho "[DRY-RUN] Would sync buffers to disk" cyan
 else
 	Print_Header "Syncing buffers to disk..."
+	CURRENT_STEP="syncing writes out to disk"
 	if timeout 60s sync; then
 		cecho "[INFO] Disk sync completed successfully." cyan
 	else
@@ -994,11 +1409,15 @@ else
 	fi
 fi
 
-[ "$ENABLE_HOOKS" = "true" ] && {
+if [ "$ENABLE_HOOKS" = "true" ]; then
 	Print_Header "Running post-update scripts..."
 	Run_Hooks "post"
-}
+fi
 
-[ "$ENABLE_LOGGING" = "true" ] && echo "==== pac-up run completed at $(date) ====" >> "$LOG_FILE"
+Reboot_Check
+
+if [ "$ENABLE_LOGGING" = "true" ]; then
+	echo "==== pac-up run completed at $(date) ====" >> "$LOG_FILE"
+fi
 
 Print_Header "Finished."
