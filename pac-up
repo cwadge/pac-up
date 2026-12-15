@@ -17,6 +17,11 @@ ENABLE_ORPHAN_CLEANUP=true
 ORPHAN_REMOVE_UNATTENDED=false  # unattended runs only list orphans unless true
 ENABLE_KERNEL_CLEANUP=true      # remove leftover module dirs of removed kernels
 ENABLE_NEWS_CHECK=true
+NEWS_GATE=true                  # hold unattended upgrades on unread Arch news
+ENABLE_FLATPAK_UPDATE=true      # silently skipped when flatpak isn't installed
+ENABLE_FLATPAK_CLEANUP=true     # remove unused system-wide Flatpak runtimes
+FLATPAK_CLEANUP_WITH_USER_APPS=false
+ENABLE_FWUPD=true               # check for firmware updates (fwupd), if installed
 ENABLE_MIRROR_OPTIMIZATION=false
 ENABLE_LOGGING=false
 ENABLE_HOOKS=true
@@ -43,9 +48,14 @@ LOG_FILE="/var/log/pac-up.log"
 
 ## INTERNAL PATHS ##
 LOCK_FILE="/run/pac-up.lock"
+STATE_DIR="/var/lib/pac-up"
+BACKUP_DIR="/var/backups/pac-up"
 SUDOERS_DIR="/etc/sudoers.d"
 MODULES_DIR="/usr/lib/modules"
+BOOT_DIRS=(/boot /efi)       # where kernel images and UKIs may live
 MIRRORLIST="/etc/pacman.d/mirrorlist"
+MIRRORLIST_BACKUPS=5         # archived mirror lists to keep
+PACMAN_LOG="/var/log/pacman.log"
 NEWS_URL="https://archlinux.org/feeds/news/"
 AUR_GIT_BASE="https://aur.archlinux.org"
 
@@ -60,6 +70,9 @@ AURHELPERBIN=""
 REFLECTORBIN=""
 PACMANMIRRORSBIN=""
 CURLBIN=""
+FLATPAKBIN=""
+FWUPDMGRBIN=""
+SCRIPTBIN=""
 
 ## RUNTIME STATE ##
 ACTION="update"              # update | install | reset-config
@@ -71,10 +84,22 @@ DBPATH="/var/lib/pacman/"
 CACHEDIR="/var/cache/pacman/pkg/"
 MIRRORS_CHANGED=false
 SYSTEM_UPDATE_FAILED=false
-SYSTEM_UPDATES=""            # dry-run: pending repo updates
+SYSTEM_UPDATE_HELD=false     # skipped on purpose: unread news, /boot space
+SYSTEM_UPDATES=""            # pending repo updates, when known
+NEWS_UNREAD=()               # "date<TAB>title" of news newer than the last acknowledged
+NEWS_NEWEST=0                # pubDate (epoch) of the newest news item fetched
+RUN_PROBLEMS=()              # failures that didn't abort the run: exit 1, fail hooks
+DRY_RUN_STOPS=()             # dry run: what would have stopped a real run (exit 2)
+RUN_STAMP=$(date '+%Y%m%d-%H%M%S')
 SUDOERS_DROP=""              # active NOPASSWD drop-in, revoked on exit
 REINSTALL_TMP=""             # helper build directory, removed on exit
 MIRROR_TMP=""                # reflector output before validation, removed on exit
+PACMAN_CAPTURE=""            # copy of pacman's output during the upgrade, removed on exit
+BOOLEAN_SETTINGS=(ENABLE_SYSTEM_UPDATE ENABLE_AUR_UPDATE ENABLE_CACHE_CLEAN
+	ENABLE_ORPHAN_CLEANUP ORPHAN_REMOVE_UNATTENDED ENABLE_KERNEL_CLEANUP
+	ENABLE_NEWS_CHECK NEWS_GATE ENABLE_FLATPAK_UPDATE ENABLE_FLATPAK_CLEANUP
+	FLATPAK_CLEANUP_WITH_USER_APPS ENABLE_FWUPD ENABLE_MIRROR_OPTIMIZATION
+	ENABLE_LOGGING ENABLE_HOOKS INTERACTIVE DRY_RUN DRY_RUN_HOOKS USE_IONICE)
 
 ## FUNCTIONS ##
 Init_Colors ()
@@ -144,10 +169,48 @@ Error_Handler ()
 	IN_ERROR_HANDLER=1
 	cecho "[FATAL] Script aborted while $CURRENT_STEP." boldred
 	echo
+	# Fail hooks get the reason, e.g. for a notification.
+	export PAC_UP_FAILURE="pac-up aborted while $CURRENT_STEP."
 	if [ "$ENABLE_HOOKS" = "true" ]; then
 		Run_Hooks "fail"
 	fi
 	exit 1
+}
+
+# A failure that doesn't stop the run, but makes it exit 1 and run the fail
+# hooks at the end.
+Record_Problem ()
+{
+	RUN_PROBLEMS+=("$1")
+}
+
+# Dry runs don't stop at a blocking check: note it, finish the preview, exit 2.
+Dry_Run_Stop ()
+{
+	DRY_RUN_STOPS+=("$1")
+}
+
+# The repo upgrade didn't complete, whether it failed or was held back.
+System_Update_Incomplete ()
+{
+	[ "$SYSTEM_UPDATE_FAILED" = "true" ] || [ "$SYSTEM_UPDATE_HELD" = "true" ]
+}
+
+# Bytes, human-readable.
+Human_Size ()
+{
+	numfmt --to=iec-i --suffix=B "$1" 2>/dev/null || printf '%sB\n' "$1"
+}
+
+# Copy a file into $BACKUP_DIR under its original path, plus a timestamp.
+Archive_File ()
+{
+	local src="$1" dest
+	dest="${BACKUP_DIR}${src}.${RUN_STAMP}"
+	mkdir -p "${dest%/*}"
+	chmod 700 "$BACKUP_DIR"
+	cp -a "$src" "$dest"
+	printf '%s\n' "$dest"
 }
 
 Bypass_Handler ()
@@ -169,6 +232,9 @@ Cleanup_On_Exit ()
 	fi
 	if [ -n "$MIRROR_TMP" ] && [ -f "$MIRROR_TMP" ]; then
 		rm -f "$MIRROR_TMP"
+	fi
+	if [ -n "$PACMAN_CAPTURE" ] && [ -f "$PACMAN_CAPTURE" ]; then
+		rm -f "$PACMAN_CAPTURE"
 	fi
 }
 
@@ -206,6 +272,10 @@ Options:
   --no-orphan-cleanup      Skip orphaned package removal
   --no-kernel-cleanup      Skip removing leftovers of removed kernels
   --no-news                Skip Arch news check
+  --no-news-gate           Show the news, but don't hold upgrades for unread items
+  --no-flatpak             Skip Flatpak updates
+  --no-flatpak-cleanup     Skip removing unused Flatpak runtimes
+  --no-fwupd               Skip the firmware update check
   --no-hooks               Skip running hook scripts
   --no-optimize-mirrors    Skip optimizing the mirror list
   --no-aur-update          Skip AUR updates
@@ -218,6 +288,11 @@ Options:
                            them unless ORPHAN_REMOVE_UNATTENDED=true)
   --kernel-cleanup         Remove leftover module directories of removed kernels
   --news                   Check the Arch news RSS feed
+  --news-gate              Hold unattended upgrades while there is unread news,
+                           and ask first in interactive runs (default)
+  --update-flatpak         Update system-wide Flatpak apps and runtimes (default)
+  --flatpak-cleanup        Remove unused system-wide Flatpak runtimes (default)
+  --fwupd                  Check for firmware updates with fwupd (default)
   --hooks                  Run hook scripts
   --optimize-mirrors       Optimize mirror list (reflector or pacman-mirrors)
   --mirror-countries=LIST  Set countries for mirrors (e.g., "US,DE" for reflector, "United_States,Germany" for pacman-mirrors)
@@ -238,6 +313,12 @@ Maintenance actions (run instead of an update):
   --install-paru           Install or reinstall paru from the AUR (alias: --reinstall-paru)
   --install-paru-bin       Install or reinstall prebuilt paru-bin; no Rust toolchain
                            needed (alias: --reinstall-paru-bin)
+
+Exit status:
+  0  Success
+  1  Error, an aborted run, or a run that finished with problems (a failed or
+     held upgrade, failed pacman hooks); the fail hooks have run
+  2  --dry-run found something that would stop a real run
 
 See $CONFIG_FILE for more configuration options.
 EOF
@@ -261,6 +342,10 @@ Parse_Arguments() {
 			--no-orphan-cleanup) CLI_SET[ENABLE_ORPHAN_CLEANUP]=false ;;
 			--no-kernel-cleanup) CLI_SET[ENABLE_KERNEL_CLEANUP]=false ;;
 			--no-news) CLI_SET[ENABLE_NEWS_CHECK]=false ;;
+			--no-news-gate) CLI_SET[NEWS_GATE]=false ;;
+			--no-flatpak) CLI_SET[ENABLE_FLATPAK_UPDATE]=false ;;
+			--no-flatpak-cleanup) CLI_SET[ENABLE_FLATPAK_CLEANUP]=false ;;
+			--no-fwupd) CLI_SET[ENABLE_FWUPD]=false ;;
 			--no-hooks) CLI_SET[ENABLE_HOOKS]=false ;;
 			--no-optimize-mirrors) CLI_SET[ENABLE_MIRROR_OPTIMIZATION]=false ;;
 			--no-aur-update) CLI_SET[ENABLE_AUR_UPDATE]=false ;;
@@ -270,6 +355,10 @@ Parse_Arguments() {
 			--orphan-cleanup) CLI_SET[ENABLE_ORPHAN_CLEANUP]=true ;;
 			--kernel-cleanup) CLI_SET[ENABLE_KERNEL_CLEANUP]=true ;;
 			--news) CLI_SET[ENABLE_NEWS_CHECK]=true ;;
+			--news-gate) CLI_SET[NEWS_GATE]=true ;;
+			--update-flatpak) CLI_SET[ENABLE_FLATPAK_UPDATE]=true ;;
+			--flatpak-cleanup) CLI_SET[ENABLE_FLATPAK_CLEANUP]=true ;;
+			--fwupd) CLI_SET[ENABLE_FWUPD]=true ;;
 			--hooks) CLI_SET[ENABLE_HOOKS]=true ;;
 			--optimize-mirrors) CLI_SET[ENABLE_MIRROR_OPTIMIZATION]=true ;;
 			--mirror-countries=*) CLI_SET[MIRROR_COUNTRIES]="${1#*=}" ;;
@@ -305,9 +394,50 @@ Apply_CLI_Overrides() {
 
 Validate_Config() {
 	CURRENT_STEP="validating configuration"
+	local name value bad=()
+	# Every check is a string comparison with "true" or "false", so anything
+	# else would count as true in some places and false in others. Normalize
+	# the usual spellings; refuse the rest.
+	for name in "${BOOLEAN_SETTINGS[@]}"; do
+		value="${!name,,}"
+		case "$value" in
+			true|yes|on|1) printf -v "$name" '%s' true ;;
+			false|no|off|0) printf -v "$name" '%s' false ;;
+			*) bad+=("$name='${!name}'") ;;
+		esac
+	done
+	if [ "${#bad[@]}" -gt 0 ]; then
+		for value in "${bad[@]}"; do
+			cecho "[ERROR] Not true or false: $value" red
+		done
+		Error_Handler
+	fi
 	if ! [[ "$REFLECTOR_COUNT" =~ ^[0-9]+$ ]] || [ "$REFLECTOR_COUNT" -lt 1 ]; then
 		cecho "[WARNING] Invalid mirror count '$REFLECTOR_COUNT', defaulting to 10" boldyellow
 		REFLECTOR_COUNT=10
+	fi
+	if ! [[ "$NICE_LEVEL" =~ ^-?[0-9]+$ ]] || [ "$NICE_LEVEL" -lt -20 ] || [ "$NICE_LEVEL" -gt 19 ]; then
+		cecho "[WARNING] Invalid NICE_LEVEL '$NICE_LEVEL', defaulting to 10" boldyellow
+		NICE_LEVEL=10
+	fi
+	if ! [[ "$IONICE_CLASS" =~ ^[1-3]$ ]]; then
+		cecho "[WARNING] Invalid IONICE_CLASS '$IONICE_CLASS', defaulting to 2" boldyellow
+		IONICE_CLASS=2
+	fi
+	if ! [[ "$IONICE_LEVEL" =~ ^[0-7]$ ]]; then
+		cecho "[WARNING] Invalid IONICE_LEVEL '$IONICE_LEVEL', defaulting to 7" boldyellow
+		IONICE_LEVEL=7
+	fi
+}
+
+# An interactive run from cron gets EOF at every pacman prompt, which pacman
+# takes as "no": the upgrade would be declined every time. Refuse instead.
+Require_Terminal() {
+	CURRENT_STEP="checking for a terminal"
+	if [ "$INTERACTIVE" = "true" ] && [ "$DRY_RUN" != "true" ] && [ ! -t 0 ]; then
+		cecho "[ERROR] Interactive run, but stdin isn't a terminal (cron?): pacman would" red
+		cecho "        answer 'no' to every prompt. Use --no-interactive for unattended runs." red
+		Error_Handler
 	fi
 }
 
@@ -361,11 +491,26 @@ ORPHAN_REMOVE_UNATTENDED=false
 # Remove module directories left behind by kernels that are no longer installed.
 ENABLE_KERNEL_CLEANUP=true
 ENABLE_NEWS_CHECK=true
+# News published since you last acknowledged it (by answering yes in an
+# interactive run) holds the upgrade: unattended runs skip it and exit 1, so the
+# fail hooks can notify you; interactive runs show it and ask first.
+NEWS_GATE=true
+# Update system-wide Flatpak apps and runtimes. Skipped quietly without flatpak.
+ENABLE_FLATPAK_UPDATE=true
+# Remove system-wide runtimes no app uses anymore. When a user has apps of their
+# own installed (which may use them), unattended runs leave them in place
+# unless the next setting is true; interactive runs ask.
+ENABLE_FLATPAK_CLEANUP=true
+FLATPAK_CLEANUP_WITH_USER_APPS=false
+# Check for firmware updates with fwupd. Interactive runs offer to apply them;
+# unattended runs only list them. Skipped quietly without fwupd.
+ENABLE_FWUPD=true
 ENABLE_MIRROR_OPTIMIZATION=false
 ENABLE_LOGGING=false
 ENABLE_HOOKS=true
-# Run hook scripts in dry-run mode; IS_DRY_RUN=true is exported so hooks can
-# check it and skip side effects. Set to false to only list hooks instead.
+# Run dry-run-aware hook scripts in dry-run mode; IS_DRY_RUN=true is exported so
+# they can skip side effects. Hooks that never mention IS_DRY_RUN are skipped.
+# Set to false to only list hooks instead.
 DRY_RUN_HOOKS=true
 # Set to false to suppress all prompts (cron/unattended runs). pacman then runs
 # with --noconfirm. The --no-interactive CLI flag overrides this setting.
@@ -479,20 +624,43 @@ Reset_Config() {
 			*) cecho "[INFO] Reset cancelled." cyan; return 0 ;;
 		esac
 	fi
-	backup="${CONFIG_FILE}.bak.$(date '+%Y%m%d-%H%M%S')"
 	if [ "$DRY_RUN" = "true" ]; then
 		if [ -e "$CONFIG_FILE" ]; then
-			cecho "[DRY-RUN] Would back up $CONFIG_FILE to $backup" cyan
+			cecho "[DRY-RUN] Would archive $CONFIG_FILE to ${BACKUP_DIR}${CONFIG_FILE}.${RUN_STAMP}" cyan
 		fi
 		cecho "[DRY-RUN] Would write default configuration to $CONFIG_FILE" cyan
 		return 0
 	fi
 	if [ -e "$CONFIG_FILE" ]; then
-		cp -p "$CONFIG_FILE" "$backup"
+		backup=$(Archive_File "$CONFIG_FILE")
 		cecho "[INFO] Previous configuration saved to $backup" cyan
 	fi
 	Write_Default_Config
 	cecho "[INFO] $CONFIG_FILE reset to defaults. Hook scripts were not touched." cyan
+}
+
+# --install and --reset-config don't source the config (it may be broken), but
+# --install should still create hook directories where HOOKS_DIR points. Read
+# that one plain assignment; anything needing expansion is ignored.
+Read_Config_HOOKS_DIR() {
+	local value
+	if [ -n "${CLI_SET[HOOKS_DIR]:-}" ] || [ ! -r "$CONFIG_FILE" ]; then
+		return 0
+	fi
+	value=$(sed -n 's/^[[:space:]]*HOOKS_DIR=//p' "$CONFIG_FILE" | tail -n 1)
+	value="${value%%[[:space:]]#*}"
+	value="${value%"${value##*[![:space:]]}"}"
+	if [[ "$value" =~ ^\"(.*)\"$ ]] || [[ "$value" =~ ^\'(.*)\'$ ]]; then
+		value="${BASH_REMATCH[1]}"
+	fi
+	if [ -z "$value" ]; then
+		return 0
+	fi
+	if [[ "$value" != /* ]] || [[ "$value" == *[\$\`\\]* ]]; then
+		cecho "[WARNING] Ignoring HOOKS_DIR in $CONFIG_FILE (not a plain absolute path): $value" boldyellow
+		return 0
+	fi
+	HOOKS_DIR="$value"
 }
 
 Apply_Resource_Limits() {
@@ -528,7 +696,8 @@ Run_Hooks() {
 			continue
 		fi
 		if [ "$DRY_RUN" = "true" ] && ! grep -q "IS_DRY_RUN" "$hook" 2>/dev/null; then
-			cecho "[WARNING] Hook '$hook_name' does not check IS_DRY_RUN and may make unintended changes" boldyellow
+			cecho "[WARNING] Skipping hook '$hook_name': it doesn't check IS_DRY_RUN, so it could make real changes." boldyellow
+			continue
 		fi
 		cecho "[INFO] Running hook: $hook_name" cyan
 		hook_status=0
@@ -543,7 +712,18 @@ Run_Hooks() {
 			fi
 			cecho "[WARNING] Hook $hook_name exited with status $hook_status, continuing." boldyellow
 		fi
-	done < <(find "$hooks_path" -mindepth 1 -maxdepth 1 -type f -executable -print0 2>/dev/null | LC_ALL=C sort -z || true)
+	done < <(List_Hooks "$hooks_path")
+}
+
+# Executable files (or symlinks to them) directly in a hook directory, in
+# lexical order. Hidden files and editor/package-manager leftovers are skipped,
+# so 'foo.bak' or 'foo~' next to 'foo' doesn't run twice.
+List_Hooks() {
+	find "$1" -mindepth 1 -maxdepth 1 -xtype f -executable \
+		! -name '.*' ! -name '*~' ! -name '*.bak' ! -name '*.orig' ! -name '*.old' \
+		! -name '*.swp' ! -name '*.disabled' ! -name '*.pacnew' ! -name '*.pacsave' \
+		! -name '*.pacorig' ! -name '*.dpkg-*' ! -name '*.rpmnew' ! -name '*.rpmsave' \
+		-print0 2>/dev/null | LC_ALL=C sort -z || true
 }
 
 Initialize_Logging() {
@@ -576,6 +756,9 @@ Detect_Bin_Paths() {
 	if [ -z "$CHECKUPDATESBIN" ]; then CHECKUPDATESBIN="$(command -v checkupdates 2>/dev/null || true)"; fi
 	if [ -z "$PACDIFFBIN" ];      then PACDIFFBIN="$(command -v pacdiff 2>/dev/null || true)"; fi
 	if [ -z "$CURLBIN" ];         then CURLBIN="$(command -v curl 2>/dev/null || true)"; fi
+	if [ -z "$FLATPAKBIN" ];      then FLATPAKBIN="$(command -v flatpak 2>/dev/null || true)"; fi
+	if [ -z "$FWUPDMGRBIN" ];     then FWUPDMGRBIN="$(command -v fwupdmgr 2>/dev/null || true)"; fi
+	if [ -z "$SCRIPTBIN" ];       then SCRIPTBIN="$(command -v script 2>/dev/null || true)"; fi
 	if [ -z "$AURHELPERBIN" ]; then
 		AURHELPERBIN="$(command -v paru 2>/dev/null || command -v yay 2>/dev/null || true)"
 	fi
@@ -597,6 +780,8 @@ Detect_Pacman_Paths() {
 		value=$("$PACMANCONFBIN" CacheDir 2>/dev/null) || value=""
 		value="${value%%$'\n'*}"
 		if [ -n "$value" ]; then CACHEDIR="$value"; fi
+		value=$("$PACMANCONFBIN" LogFile 2>/dev/null) || value=""
+		if [ -n "$value" ]; then PACMAN_LOG="$value"; fi
 	fi
 	DBPATH="${DBPATH%/}"
 	CACHEDIR="${CACHEDIR%/}"
@@ -615,6 +800,19 @@ Sanity_Check() {
 	if [ ! -x "$CHECKUPDATESBIN" ] || [ ! -x "$PACCACHEBIN" ] || [ ! -x "$PACDIFFBIN" ]; then
 		cecho "[INFO] Some features work best with pacman-contrib installed (checkupdates, paccache, pacdiff)." cyan
 	fi
+	# Optional extras: quietly off when not installed, unless asked for by flag.
+	if [ "$ENABLE_FLATPAK_UPDATE" = "true" ] && [ ! -x "$FLATPAKBIN" ]; then
+		if [ "${CLI_SET[ENABLE_FLATPAK_UPDATE]:-}" = "true" ]; then
+			cecho "[INFO] flatpak is not installed, skipping Flatpak updates." cyan
+		fi
+		ENABLE_FLATPAK_UPDATE=false
+	fi
+	if [ "$ENABLE_FWUPD" = "true" ] && [ ! -x "$FWUPDMGRBIN" ]; then
+		if [ "${CLI_SET[ENABLE_FWUPD]:-}" = "true" ]; then
+			cecho "[INFO] fwupd is not installed, skipping the firmware check." cyan
+		fi
+		ENABLE_FWUPD=false
+	fi
 }
 
 # A db.lck means another package manager is running, or a crashed one left the
@@ -627,6 +825,7 @@ Check_Pacman_Lock() {
 	fi
 	if [ "$DRY_RUN" = "true" ]; then
 		cecho "[DRY-RUN] $lock exists: a real run would stop here." yellow
+		Dry_Run_Stop "the pacman database is locked ($lock exists)"
 		return 0
 	fi
 	# pamac-daemon (Manjaro) and packagekitd (software centers) refresh in the
@@ -728,14 +927,16 @@ Optimize_Mirrors() {
 		MIRROR_TMP=$(mktemp "${MIRRORLIST%/*}/.mirrorlist.XXXXXX")
 		if "$REFLECTORBIN" "${args[@]}" --save "$MIRROR_TMP" \
 			&& grep -q '^[[:space:]]*Server[[:space:]]*=' "$MIRROR_TMP"; then
+			local saved=""
 			if [ -f "$MIRRORLIST" ]; then
-				cp -p "$MIRRORLIST" "${MIRRORLIST}.bak"
+				saved=$(Archive_File "$MIRRORLIST")
+				Prune_Mirrorlist_Backups
 			fi
 			chmod 644 "$MIRROR_TMP"
 			mv -f "$MIRROR_TMP" "$MIRRORLIST"
 			MIRROR_TMP=""
 			MIRRORS_CHANGED=true
-			cecho "[INFO] Mirror list updated (previous list saved to ${MIRRORLIST}.bak)." cyan
+			cecho "[INFO] Mirror list updated${saved:+ (previous list saved to $saved)}." cyan
 		else
 			rm -f "$MIRROR_TMP"
 			MIRROR_TMP=""
@@ -761,39 +962,275 @@ Optimize_Mirrors() {
 	fi
 }
 
-Check_Arch_News() {
-	CURRENT_STEP="checking Arch news"
-	local feed
-	cecho "[INFO] Fetching latest Arch news..." cyan
-	if ! feed=$("$CURLBIN" -fsS --max-time 30 "$NEWS_URL" 2>/dev/null); then
-		cecho "[WARNING] Could not fetch Arch news from $NEWS_URL." boldyellow
-		return 0
-	fi
-	printf '%s\n' "$feed" \
-		| grep -o "<title>[^<]*</title>" \
-		| grep -v "Arch Linux: Recent news updates" \
-		| sed 's/<title>\(.*\)<\/title>/\1/' \
+# Nightly mirror optimization would otherwise archive a list per run forever.
+Prune_Mirrorlist_Backups() {
+	local -a saved=()
+	local i
+	mapfile -t saved < <(find "${BACKUP_DIR}${MIRRORLIST%/*}" -maxdepth 1 -type f \
+		-name "${MIRRORLIST##*/}.[0-9]*-[0-9]*" -print 2>/dev/null | LC_ALL=C sort -r || true)
+	for (( i = MIRRORLIST_BACKUPS; i < ${#saved[@]}; i++ )); do
+		rm -f "${saved[$i]}"
+	done
+}
+
+# Arch news, newest first, as "epoch<TAB>title" lines, from the RSS on stdin.
+Parse_News_Feed() {
+	local when title epoch
+	tr '\r\n' '  ' \
+		| awk 'BEGIN { RS = "<item>" } NR > 1 {
+			t = $0; if (!sub(/.*<title>/, "", t)) next; sub(/<\/title>.*/, "", t)
+			d = $0; if (!sub(/.*<pubDate>/, "", d)) next; sub(/<\/pubDate>.*/, "", d)
+			print d "\t" t }' \
 		| sed '
+			s/<!\[CDATA\[//g
+			s/\]\]>//g
 			s/&gt;/>/g
 			s/&lt;/</g
 			s/&quot;/"/g
 			s/&#39;/'"'"'/g
 			s/&apos;/'"'"'/g
 			s/&nbsp;/ /g
-			s/&copy;/©/g
-			s/&reg;/®/g
-			s/&trade;/™/g
 			s/&mdash;/—/g
 			s/&ndash;/–/g
 			s/&hellip;/…/g
 			s/&amp;/\&/g
 			' \
-		| awk 'NR <= 5 { printf "%2d. %s\n", NR, $0 }' || cecho "[WARNING] Could not parse the Arch news feed." boldyellow
+		| while IFS=$'\t' read -r when title; do
+			epoch=$(date -d "$when" '+%s' 2>/dev/null) || continue
+			printf '%s\t%s\n' "$epoch" "$title"
+		done
+}
+
+# Epoch of the newest news item acknowledged so far. Without a record yet, the
+# start of the last full upgrade in pacman's log stands in: news published
+# since then is what this system hasn't been upgraded past. With neither,
+# everything counts as read.
+News_Seen() {
+	local seen="" when
+	if [ -r "$STATE_DIR/news-seen" ]; then
+		seen=$(< "$STATE_DIR/news-seen")
+	fi
+	if [[ "$seen" =~ ^[0-9]+$ ]]; then
+		printf '%s\n' "$seen"
+		return 0
+	fi
+	when=$(grep -a '\[PACMAN\] starting full system upgrade' "$PACMAN_LOG" 2>/dev/null \
+		| tail -n 1 | sed -n 's/^\[\([^]]*\)\].*/\1/p') || when=""
+	seen=""
+	if [ -n "$when" ]; then
+		seen=$(date -d "$when" '+%s' 2>/dev/null) || seen=""
+	fi
+	if [ -z "$seen" ]; then
+		seen=$(date '+%s')
+	fi
+	if [ "$DRY_RUN" != "true" ]; then
+		Write_News_Seen "$seen"
+	fi
+	printf '%s\n' "$seen"
+}
+
+Write_News_Seen() {
+	local tmp
+	mkdir -p "$STATE_DIR"
+	tmp=$(mktemp "$STATE_DIR/.news-seen.XXXXXX")
+	printf '%s\n' "$1" > "$tmp"
+	chmod 644 "$tmp"
+	mv -f "$tmp" "$STATE_DIR/news-seen"
+}
+
+Check_Arch_News() {
+	CURRENT_STEP="checking Arch news"
+	local feed seen line epoch title day i=0
+	local -a items=()
+	cecho "[INFO] Fetching latest Arch news..." cyan
+	if ! feed=$("$CURLBIN" -fsS --max-time 30 "$NEWS_URL" 2>/dev/null); then
+		cecho "[WARNING] Could not fetch Arch news from $NEWS_URL; unread news can't be checked." boldyellow
+		return 0
+	fi
+	mapfile -t items < <(printf '%s\n' "$feed" | Parse_News_Feed | LC_ALL=C sort -t $'\t' -k1,1nr || true)
+	if [ "${#items[@]}" -eq 0 ]; then
+		cecho "[WARNING] Could not parse the Arch news feed; unread news can't be checked." boldyellow
+		return 0
+	fi
+	seen=$(News_Seen)
+	for line in "${items[@]}"; do
+		epoch="${line%%$'\t'*}"
+		title="${line#*$'\t'}"
+		day=$(date -d "@$epoch" '+%Y-%m-%d')
+		if [ "$epoch" -gt "$NEWS_NEWEST" ]; then
+			NEWS_NEWEST="$epoch"
+		fi
+		i=$(( i + 1 ))
+		if [ "$epoch" -gt "$seen" ]; then
+			NEWS_UNREAD+=("$day"$'\t'"$title")
+			cecho "  NEW $day  $title" boldyellow
+		elif [ "$i" -le 5 ]; then
+			cecho "      $day  $title"
+		fi
+	done
+	if [ "${#NEWS_UNREAD[@]}" -gt 0 ]; then
+		cecho "[NOTICE] ${#NEWS_UNREAD[@]} news item(s) since $(date -d "@$seen" '+%Y-%m-%d %H:%M'): read them at https://archlinux.org/news/" boldyellow
+	fi
+}
+
+# Unread news can mean manual steps before or after the upgrade. Interactive
+# runs ask; unattended runs hold the upgrade and fail, so the fail hooks fire.
+News_Gate() {
+	CURRENT_STEP="checking for unread Arch news"
+	local count="${#NEWS_UNREAD[@]}" item titles=""
+	if [ "$count" -eq 0 ]; then
+		return 0
+	fi
+	for item in "${NEWS_UNREAD[@]}"; do
+		titles+="${titles:+; }${item#*$'\t'}"
+	done
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ "$INTERACTIVE" = "true" ]; then
+			cecho "[DRY-RUN] A real run would ask before upgrading ($count unread news item(s))." yellow
+		else
+			cecho "[DRY-RUN] An unattended run would hold the upgrade ($count unread news item(s))." yellow
+			Dry_Run_Stop "unread Arch news would hold the upgrade: $titles"
+		fi
+		return 0
+	fi
+	if [ "$INTERACTIVE" = "true" ]; then
+		Ask "==> $count unread news item(s) above may need manual steps. Upgrade now? [y/N] "
+		case "$REPLY" in
+			[yY]|[yY][eE][sS])
+				Write_News_Seen "$NEWS_NEWEST"
+				;;
+			*)
+				SYSTEM_UPDATE_HELD=true
+				cecho "[INFO] Upgrade skipped; the news stays unread until you answer yes." cyan
+				;;
+		esac
+		return 0
+	fi
+	SYSTEM_UPDATE_HELD=true
+	cecho "[WARNING] Holding the upgrade: $count unread news item(s)." boldyellow
+	cecho "[INFO] Read them, then run pac-up interactively and answer yes to acknowledge" cyan
+	cecho "[INFO] (or set NEWS_GATE=false)." cyan
+	Record_Problem "Upgrade held for unread Arch news: $titles"
+}
+
+# Runs pacman, keeping a copy of its output in $PACMAN_CAPTURE: failed hooks
+# and install scriptlets don't always show in pacman's exit status. On a
+# terminal, script(1) keeps pacman's progress bars and prompts intact.
+Run_Pacman() {
+	local cmd
+	if [ -z "$PACMAN_CAPTURE" ]; then
+		PACMAN_CAPTURE=$(mktemp /tmp/pac-up-pacman.XXXXXX)
+	fi
+	if [ -t 1 ] && [ -t 0 ] && [ -x "$SCRIPTBIN" ]; then
+		printf -v cmd '%q ' "$PACMANBIN" "$@"
+		SHELL=/bin/bash "$SCRIPTBIN" -qaefc "$cmd" "$PACMAN_CAPTURE"
+	elif [ -t 1 ]; then
+		"$PACMANBIN" "$@"
+	else
+		"$PACMANBIN" "$@" 2>&1 | tee -a "$PACMAN_CAPTURE"
+	fi
+}
+
+# Records a problem if pacman reported a failed hook or install scriptlet.
+# The message is matched in English and, when gettext is around, in the
+# current locale's translation.
+Check_Pacman_Errors() {
+	local -a msgs=("command failed to execute correctly")
+	local local_msg text
+	if [ -z "$PACMAN_CAPTURE" ] || [ ! -s "$PACMAN_CAPTURE" ]; then
+		return 0
+	fi
+	if command -v gettext >/dev/null 2>&1; then
+		local_msg=$(gettext -d libalpm -e 'command failed to execute correctly\n' 2>/dev/null) || local_msg=""
+		if [ -n "$local_msg" ] && [ "$local_msg" != "${msgs[0]}" ]; then
+			msgs+=("$local_msg")
+		fi
+	fi
+	text=$(sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r/\n/g' "$PACMAN_CAPTURE")
+	for local_msg in "${msgs[@]}"; do
+		if printf '%s\n' "$text" | grep -qF -- "$local_msg"; then
+			cecho "[ERROR] pacman reported a failed hook or install scriptlet:" red
+			while IFS= read -r local_msg; do
+				cecho "[ERROR]   $local_msg" red
+			done < <(printf '%s\n' "$text" | grep -i 'error' | awk 'NF && !seen[$0]++' | head -n 10)
+			cecho "[INFO] Details are in $PACMAN_LOG. Fix the cause and re-run the hook (e.g. mkinitcpio -P)" cyan
+			cecho "[INFO] before rebooting." cyan
+			Record_Problem "pacman reported a failed hook or install scriptlet during the upgrade"
+			return 0
+		fi
+	done
+}
+
+# Pending repo updates, one "name old -> new" per line, without ignored ones.
+Filter_Updates() {
+	grep -v '\[ignored\][[:space:]]*$' || true
+}
+
+# Rebuilding a kernel's images needs room for them to grow. mkinitcpio writes
+# through a temp file when there's room for 1.25x the old image and in place
+# otherwise, so what must fit is the growth; a quarter of the current size, the
+# same headroom mkinitcpio assumes, is required on each boot filesystem.
+Boot_Space_Check() {
+	local prefix="$1" f base root re name size total avail need
+	local -a pending=() kernels=() bases=()
+	BOOT_SPACE_MSG=""
+	if [ -z "$SYSTEM_UPDATES" ]; then
+		return 0
+	fi
+	mapfile -t pending < <(printf '%s\n' "$SYSTEM_UPDATES" | awk '{ print $1 }')
+	for f in "$MODULES_DIR"/*/pkgbase; do
+		[ -r "$f" ] || continue
+		base=$(< "$f")
+		for name in "${pending[@]}"; do
+			if [ "$name" = "$base" ] && [[ " ${kernels[*]} " != *" $base "* ]]; then
+				kernels+=("$base")
+			fi
+		done
+	done
+	if [ "${#kernels[@]}" -eq 0 ]; then
+		return 0
+	fi
+	for base in "${kernels[@]}"; do
+		bases+=("$(printf '%s' "$base" | sed 's/[][\.^$*+?(){}|/]/\\&/g')")
+	done
+	re="(^|[-_])($(IFS='|'; printf '%s' "${bases[*]}"))(-fallback)?(\.[A-Za-z]+)?$"
+	for root in "${BOOT_DIRS[@]}"; do
+		[ -d "$root" ] || continue
+		total=0
+		while IFS= read -r -d '' f; do
+			name="${f##*/}"
+			if [[ "$name" =~ $re ]]; then
+				size=$(stat -c '%s' "$f" 2>/dev/null) || size=0
+				total=$(( total + size ))
+			fi
+		done < <(find "$root" -xdev -type f -print0 2>/dev/null || true)
+		if [ "$total" -eq 0 ]; then
+			continue
+		fi
+		avail=$(df -B1 --output=avail "$root" 2>/dev/null | tail -n 1 | tr -d '[:space:]') || avail=""
+		[[ "$avail" =~ ^[0-9]+$ ]] || continue
+		need=$(( total / 4 ))
+		if [ "$avail" -lt "$need" ]; then
+			BOOT_SPACE_MSG="not enough space in $root for the ${kernels[*]} update: $(Human_Size "$avail") free, about $(Human_Size "$need") needed"
+			cecho "$prefix Not enough space in $root to rebuild the images for ${kernels[*]}:" red
+			cecho "$prefix   $(Human_Size "$avail") free; their images there take $(Human_Size "$total"), so about" red
+			cecho "$prefix   $(Human_Size "$need") is needed for them to grow. Free some space in $root first." red
+			return 1
+		fi
+	done
+	return 0
+}
+
+# Installed keyring packages with an update pending (archlinux-keyring,
+# manjaro-keyring, endeavouros-keyring, ...).
+Pending_Keyrings() {
+	printf '%s\n' "$SYSTEM_UPDATES" | awk '$1 ~ /-keyring$/ { print $1 }'
 }
 
 Update_System() {
 	CURRENT_STEP="updating system packages"
-	local rc=0 count
+	local rc=0 count synced=false refresh=-Sy
+	local -a keyrings=()
 	if [ "$DRY_RUN" = "true" ]; then
 		cecho "[DRY-RUN] Checking for available updates..." cyan
 		if [ -x "$CHECKUPDATESBIN" ]; then
@@ -809,6 +1246,7 @@ Update_System() {
 			cecho "[DRY-RUN] local package database, which may be out of date." yellow
 			SYSTEM_UPDATES=$("$PACMANBIN" -Qu 2>/dev/null) || SYSTEM_UPDATES=""
 		fi
+		SYSTEM_UPDATES=$(printf '%s\n' "$SYSTEM_UPDATES" | Filter_Updates | awk 'NF')
 		if [ -n "$SYSTEM_UPDATES" ]; then
 			count=$(printf '%s\n' "$SYSTEM_UPDATES" | awk 'END { print NR }')
 			cecho "[DRY-RUN] Packages that would be upgraded ($count total):" cyan
@@ -816,24 +1254,91 @@ Update_System() {
 			if [ "$count" -gt 15 ]; then
 				cecho "[DRY-RUN] ... and $((count - 15)) more packages" cyan
 			fi
+			mapfile -t keyrings < <(Pending_Keyrings)
+			if [ "${#keyrings[@]}" -gt 0 ]; then
+				cecho "[DRY-RUN] Would update ${keyrings[*]} first, then the rest" cyan
+			fi
+			if ! Boot_Space_Check "[DRY-RUN]"; then
+				Dry_Run_Stop "$BOOT_SPACE_MSG"
+			fi
 		else
 			cecho "[DRY-RUN] System is already up to date" cyan
 		fi
 		return 0
 	fi
 
+	if [ "$SYSTEM_UPDATE_HELD" = "true" ]; then
+		cecho "[INFO] Upgrade held; skipping system packages." cyan
+		return 0
+	fi
 	if [ "$MIRRORS_CHANGED" = "true" ]; then
 		# New mirrors may be behind the old ones; force a full database refresh.
-		cecho "[INFO] Mirror list changed, forcing a full database refresh..." cyan
-		"$PACMANBIN" -Syyu "${PAC_UNATTENDED[@]}" || rc=$?
+		cecho "[INFO] Mirror list changed, forcing a full database refresh." cyan
+		refresh=-Syy
+	fi
+
+	# Find out what's pending before touching the real databases when possible
+	# (checkupdates uses a temporary copy); otherwise sync first, then look.
+	if [ -x "$CHECKUPDATESBIN" ] && { SYSTEM_UPDATES=$("$CHECKUPDATESBIN" 2>/dev/null) || [ "$?" -eq 2 ]; }; then
+		:
 	else
-		cecho "[INFO] Updating package database and system..." cyan
-		"$PACMANBIN" -Syu "${PAC_UNATTENDED[@]}" || rc=$?
+		cecho "[INFO] Refreshing package databases..." cyan
+		Run_Pacman "$refresh" || rc=$?
+		if [ "$rc" -ne 0 ]; then
+			Update_System_Failed "$rc"
+			return 0
+		fi
+		synced=true
+		SYSTEM_UPDATES=$("$PACMANBIN" -Qu 2>/dev/null) || SYSTEM_UPDATES=""
+	fi
+	SYSTEM_UPDATES=$(printf '%s\n' "$SYSTEM_UPDATES" | Filter_Updates | awk 'NF')
+
+	if ! Boot_Space_Check "[ERROR]"; then
+		SYSTEM_UPDATE_HELD=true
+		Record_Problem "Upgrade held: $BOOT_SPACE_MSG"
+		if [ "$synced" = "true" ]; then
+			cecho "[WARNING] The package databases are already refreshed: install nothing with pacman -S" boldyellow
+			cecho "[WARNING] until the full upgrade has run." boldyellow
+		fi
+		return 0
+	fi
+
+	# A machine that sat for a while may have packages signed by keys newer
+	# than its keyring, and pacman checks every signature before installing
+	# anything. Update the keyrings in a transaction of their own first.
+	mapfile -t keyrings < <(Pending_Keyrings)
+	if [ "${#keyrings[@]}" -gt 0 ]; then
+		cecho "[INFO] Updating ${keyrings[*]} first..." cyan
+		if [ "$synced" = "false" ]; then
+			Run_Pacman "$refresh" || rc=$?
+			synced=true
+		fi
+		if [ "$rc" -eq 0 ]; then
+			Run_Pacman -S --needed "${PAC_UNATTENDED[@]}" "${keyrings[@]}" || rc=$?
+		fi
+		if [ "$rc" -ne 0 ]; then
+			Update_System_Failed "$rc"
+			return 0
+		fi
+	fi
+
+	cecho "[INFO] Upgrading the system..." cyan
+	if [ "$synced" = "true" ]; then
+		Run_Pacman -Su "${PAC_UNATTENDED[@]}" || rc=$?
+	else
+		Run_Pacman "${refresh}u" "${PAC_UNATTENDED[@]}" || rc=$?
 	fi
 	if [ "$rc" -ne 0 ]; then
-		SYSTEM_UPDATE_FAILED=true
-		cecho "[WARNING] System update failed (exit code $rc); package removal steps will be skipped." boldyellow
+		Update_System_Failed "$rc"
 	fi
+	Check_Pacman_Errors
+}
+
+Update_System_Failed() {
+	SYSTEM_UPDATE_FAILED=true
+	cecho "[WARNING] System update failed (exit code $1); AUR updates and package removal will be skipped." boldyellow
+	Record_Problem "System update failed (pacman exit code $1)"
+	Check_Pacman_Errors
 }
 
 Update_AUR() {
@@ -846,6 +1351,21 @@ Update_AUR() {
 	if [ "$INTERACTIVE" = "false" ] && [ "$DRY_RUN" = "false" ]; then
 		cecho "[WARNING] AUR updates are not supported in non-interactive mode, skipping..." boldyellow
 		return 0
+	fi
+	# AUR builds against a system whose repo packages aren't current, with repo
+	# dependencies pulled from newer sync databases, is a partial upgrade.
+	if [ "$DRY_RUN" != "true" ]; then
+		if System_Update_Incomplete; then
+			cecho "[WARNING] Skipping AUR updates: the system upgrade didn't complete." boldyellow
+			return 0
+		fi
+		updates=$("$PACMANBIN" -Qu 2>/dev/null | Filter_Updates | awk 'NF') || updates=""
+		if [ -n "$updates" ]; then
+			count=$(printf '%s\n' "$updates" | awk 'END { print NR }')
+			cecho "[WARNING] Skipping AUR updates: $count repo package(s) have updates pending." boldyellow
+			cecho "[INFO] Upgrade the system first (pac-up with the system update enabled)." cyan
+			return 0
+		fi
 	fi
 	if ! Resolve_AUR_User; then
 		Warn_Handler
@@ -881,6 +1401,119 @@ Update_AUR() {
 		cecho "[WARNING] $helper_name failed (exit code: $rc)." boldyellow
 		cecho "[INFO] If $helper_name itself is broken or needs rebuilding, run: pac-up --reinstall-${helper_name}" cyan
 	fi
+}
+
+# Users with Flatpak apps installed for themselves (per-user installations).
+Users_With_Flatpak_Apps() {
+	local user uid home rest
+	while IFS=: read -r user _ uid _ _ home rest; do
+		[[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ge 1000 ] || continue
+		if [ -d "$home/.local/share/flatpak/app" ] \
+			&& [ -n "$(ls -A "$home/.local/share/flatpak/app" 2>/dev/null)" ]; then
+			printf '%s\n' "$user"
+		fi
+	done < <(getent passwd || true)
+}
+
+Update_Flatpak() {
+	CURRENT_STEP="updating Flatpak apps"
+	local rc=0 updates count
+	if [ "$DRY_RUN" = "true" ]; then
+		if ! updates=$("$FLATPAKBIN" remote-ls --updates --system --columns=application </dev/null 2>/dev/null); then
+			cecho "[DRY-RUN] Couldn't check for Flatpak updates." yellow
+		elif [ -n "$updates" ]; then
+			count=$(printf '%s\n' "$updates" | awk 'NF' | awk 'END { print NR }')
+			cecho "[DRY-RUN] Flatpak apps and runtimes that would be updated ($count total):" cyan
+			printf '%s\n' "$updates" | awk 'NF && NR <= 10 { print "  " $0 }'
+			if [ "$count" -gt 10 ]; then
+				cecho "[DRY-RUN] ... and $((count - 10)) more" cyan
+			fi
+		else
+			cecho "[DRY-RUN] Flatpak apps are up to date" cyan
+		fi
+	else
+		cecho "[INFO] Updating system-wide Flatpak apps and runtimes..." cyan
+		if [ "$INTERACTIVE" = "true" ]; then
+			"$FLATPAKBIN" update --system || rc=$?
+		else
+			"$FLATPAKBIN" update --system --noninteractive </dev/null || rc=$?
+		fi
+		if [ "$rc" -ne 0 ]; then
+			cecho "[WARNING] Flatpak update failed (exit code $rc)." boldyellow
+			Record_Problem "Flatpak update failed (exit code $rc)"
+			return 0
+		fi
+	fi
+	if [ "$ENABLE_FLATPAK_CLEANUP" = "true" ]; then
+		Clean_Flatpak
+	fi
+}
+
+# 'flatpak uninstall --unused --system' judges by system-wide apps only, so a
+# runtime that a user's own app needs can look unused.
+Clean_Flatpak() {
+	CURRENT_STEP="removing unused Flatpak runtimes"
+	local -a users=()
+	mapfile -t users < <(Users_With_Flatpak_Apps)
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ "${#users[@]}" -gt 0 ] && [ "$INTERACTIVE" = "false" ] && [ "$FLATPAK_CLEANUP_WITH_USER_APPS" != "true" ]; then
+			cecho "[DRY-RUN] Would leave unused runtimes in place (users with their own Flatpak apps: ${users[*]})" cyan
+		else
+			cecho "[DRY-RUN] Would remove unused system-wide runtimes (flatpak uninstall --unused --system)" cyan
+		fi
+		return 0
+	fi
+	if [ "${#users[@]}" -gt 0 ]; then
+		if [ "$INTERACTIVE" = "true" ]; then
+			cecho "[INFO] Users with their own Flatpak apps (${users[*]}) may need runtimes listed" cyan
+			cecho "[INFO] as unused below. Check the list before confirming." cyan
+		elif [ "$FLATPAK_CLEANUP_WITH_USER_APPS" != "true" ]; then
+			cecho "[INFO] Unused runtimes left in place (users with their own Flatpak apps: ${users[*]})." cyan
+			cecho "[INFO] FLATPAK_CLEANUP_WITH_USER_APPS=true removes them anyway." cyan
+			return 0
+		fi
+	fi
+	if [ "$INTERACTIVE" = "true" ]; then
+		"$FLATPAKBIN" uninstall --unused --system || Warn_Handler
+	else
+		"$FLATPAKBIN" uninstall --unused --system --noninteractive </dev/null || Warn_Handler
+	fi
+}
+
+# Firmware updates from LVFS. Interactive runs offer to apply them; unattended
+# runs only list them, since flashing firmware usually wants a reboot.
+Check_Firmware() {
+	CURRENT_STEP="checking for firmware updates"
+	local rc=0 out
+	if [ "$DRY_RUN" != "true" ]; then
+		# Exit code 2 means the metadata was already current.
+		"$FWUPDMGRBIN" refresh </dev/null >/dev/null 2>&1 || true
+	fi
+	out=$("$FWUPDMGRBIN" get-updates --no-unreported-check --no-metadata-check </dev/null 2>&1) || rc=$?
+	case "$rc" in
+		2)
+			cecho "[INFO] No firmware updates available." cyan
+			;;
+		0)
+			cecho "[NOTICE] Firmware updates are available:" boldyellow
+			printf '%s\n' "$out" | awk 'NF && NR <= 40 { print "  " $0 }'
+			if [ "$DRY_RUN" = "true" ]; then
+				cecho "[DRY-RUN] An interactive run would offer to apply them; an unattended one only lists them." cyan
+			elif [ "$INTERACTIVE" = "true" ]; then
+				Ask "==> Apply them now? (Decline fwupd's restart offer until pac-up finishes.) [y/N] "
+				case "$REPLY" in
+					[yY]|[yY][eE][sS]) "$FWUPDMGRBIN" update || Warn_Handler ;;
+					*) cecho "[INFO] Apply them later with: fwupdmgr update" cyan ;;
+				esac
+			else
+				cecho "[INFO] Apply them with: fwupdmgr update" cyan
+			fi
+			;;
+		*)
+			cecho "[WARNING] fwupdmgr get-updates failed (exit code $rc):" boldyellow
+			printf '%s\n' "$out" | awk 'NF && NR <= 5 { print "  " $0 }'
+			;;
+	esac
 }
 
 # Lists .pacnew/.pacsave/.pacorig files waiting to be merged.
@@ -941,6 +1574,8 @@ Clean_Cache() {
 		if [ -x "$PACCACHEBIN" ]; then
 			result=$("$PACCACHEBIN" -d 2>/dev/null | awk 'NF { line = $0 } END { sub(/^==> /, "", line); print line }') || result=""
 			cecho "[DRY-RUN] Would keep the last 3 versions of each package (paccache -r)${result:+: $result}" cyan
+			result=$("$PACCACHEBIN" -duk0 2>/dev/null | awk 'NF { line = $0 } END { sub(/^==> /, "", line); print line }') || result=""
+			cecho "[DRY-RUN] Would remove all versions of uninstalled packages (paccache -ruk0)${result:+: $result}" cyan
 		else
 			cecho "[DRY-RUN] Would remove all untracked package files (pacman -Sc)" cyan
 		fi
@@ -948,6 +1583,8 @@ Clean_Cache() {
 		if [ -x "$PACCACHEBIN" ]; then
 			cecho "[INFO] Keeping last 3 versions of cached packages..." cyan
 			"$PACCACHEBIN" -r || Warn_Handler
+			cecho "[INFO] Removing cached packages that are no longer installed..." cyan
+			"$PACCACHEBIN" -ruk0 || Warn_Handler
 		else
 			cecho "[INFO] Removing all untracked package files (paccache not available)..." cyan
 			"$PACMANBIN" -Sc "${PAC_UNATTENDED[@]}" || Warn_Handler
@@ -972,13 +1609,10 @@ Clean_AUR_Cache() {
 		return 0
 	fi
 
-	local found_any=false helper helper_bin cache_dir cache_size paru_label subdir target
-	# yay honours --noconfirm for -Sc and is driven via its own command.
-	# paru reads its -Sc confirmation prompts from /dev/tty, bypassing stdin,
-	# so it cannot be driven non-interactively; its cache dirs are removed directly.
+	local found_any=false helper helper_bin cache_dir cache_size
 	for helper in yay paru; do
 		cache_dir="${user_home}/.cache/${helper}"
-		if [ ! -d "$cache_dir" ]; then
+		if [ ! -d "$cache_dir" ] || [ -L "$cache_dir" ]; then
 			continue
 		fi
 		found_any=true
@@ -986,7 +1620,8 @@ Clean_AUR_Cache() {
 		helper_bin=$(command -v "$helper" 2>/dev/null || true)
 
 		if [ -n "$helper_bin" ] && [ "$helper" = "yay" ]; then
-			# -Sc --aur limits yay to ~/.cache/yay; paccache already handled pacman's cache.
+			# yay -Sc --aur removes clones of uninstalled packages and cleans the
+			# rest, keeping each clone's record of what you last reviewed.
 			if [ "$DRY_RUN" = "true" ]; then
 				cecho "[DRY-RUN] Found yay cache: $cache_dir ($cache_size)" cyan
 				cecho "[DRY-RUN] Would run: runuser -u $aur_user -- $helper_bin -Sc --aur --noconfirm" cyan
@@ -994,33 +1629,23 @@ Clean_AUR_Cache() {
 				cecho "[INFO] Cleaning yay cache ($cache_size) as $aur_user..." cyan
 				runuser -u "$aur_user" -- "$helper_bin" -Sc --aur --noconfirm </dev/null || Warn_Handler
 			fi
-		elif [ "$helper" = "paru" ]; then
-			# 'clone' holds AUR build trees; 'diff' holds saved PKGBUILD diffs.
-			if [ -n "$helper_bin" ]; then paru_label="paru"; else paru_label="paru (orphaned)"; fi
+		elif [ -n "$helper_bin" ]; then
+			# paru's -Sc prompts on /dev/tty, so it can't run unattended. Do what
+			# it does by hand, as the user.
 			if [ "$DRY_RUN" = "true" ]; then
-				cecho "[DRY-RUN] Found ${paru_label} cache: $cache_dir ($cache_size)" cyan
-				for subdir in clone diff; do
-					if [ -d "${cache_dir}/${subdir}" ]; then
-						cecho "[DRY-RUN] Would remove contents of: ${cache_dir}/${subdir}" cyan
-					fi
-				done
+				cecho "[DRY-RUN] Found paru cache: $cache_dir ($cache_size)" cyan
 			else
-				cecho "[INFO] Cleaning ${paru_label} cache ($cache_size)..." cyan
-				for subdir in clone diff; do
-					target="${cache_dir}/${subdir}"
-					if [ -d "$target" ]; then
-						runuser -u "$aur_user" -- find "$target" -mindepth 1 -delete || Warn_Handler
-					fi
-				done
+				cecho "[INFO] Cleaning paru cache ($cache_size) as $aur_user..." cyan
 			fi
+			Clean_AUR_Clones "$aur_user" "$cache_dir/clone"
 		else
-			# yay's binary is gone but its cache was left behind
+			# The helper is gone but its cache was left behind.
 			if [ "$DRY_RUN" = "true" ]; then
 				cecho "[DRY-RUN] Found orphaned ${helper} cache (binary absent): $cache_dir ($cache_size)" cyan
 				cecho "[DRY-RUN] Would remove: $cache_dir" cyan
 			else
 				cecho "[INFO] ${helper} not installed; removing orphaned cache ($cache_size): $cache_dir..." cyan
-				rm -rf "$cache_dir" || Warn_Handler
+				runuser -u "$aur_user" -- rm -rf -- "$cache_dir" || Warn_Handler
 			fi
 		fi
 	done
@@ -1032,6 +1657,70 @@ Clean_AUR_Cache() {
 			cecho "[INFO] No yay or paru cache directories found." cyan
 		fi
 	fi
+}
+
+# Clones of installed AUR packages are kept, minus build products and sources
+# (git clean): the clone records the last commit you reviewed, so the next
+# update shows only what changed. Clones of packages that are no longer
+# installed are removed. Non-git directories are left alone.
+Clean_AUR_Clones() {
+	local user="$1" clone_root="$2" d name
+	local -a keep=() cleaned=() removed=()
+	if [ ! -d "$clone_root" ] || [ -L "$clone_root" ]; then
+		return 0
+	fi
+	mapfile -t keep < <(Foreign_Names_And_Bases)
+	for d in "$clone_root"/*/; do
+		d="${d%/}"
+		name="${d##*/}"
+		if [ -L "$d" ] || [ ! -d "$d/.git" ]; then
+			continue
+		fi
+		if [[ $'\n'"$(printf '%s\n' "${keep[@]}")"$'\n' == *$'\n'"$name"$'\n'* ]]; then
+			cleaned+=("$name")
+			if [ "$DRY_RUN" != "true" ]; then
+				runuser -u "$user" -- git -C "$d" clean -ffdxq </dev/null || Warn_Handler
+			fi
+		else
+			removed+=("$name")
+			if [ "$DRY_RUN" != "true" ]; then
+				runuser -u "$user" -- rm -rf -- "$d" || Warn_Handler
+			fi
+		fi
+	done
+	if [ "$DRY_RUN" = "true" ]; then
+		if [ "${#cleaned[@]}" -gt 0 ]; then
+			cecho "[DRY-RUN] Would clean build files from ${#cleaned[@]} clone(s) of installed packages" cyan
+		fi
+		if [ "${#removed[@]}" -gt 0 ]; then
+			cecho "[DRY-RUN] Would remove ${#removed[@]} clone(s) of uninstalled packages: ${removed[*]}" cyan
+		fi
+	else
+		if [ "${#cleaned[@]}" -gt 0 ]; then
+			cecho "[INFO] Cleaned build files from ${#cleaned[@]} clone(s) of installed packages." cyan
+		fi
+		if [ "${#removed[@]}" -gt 0 ]; then
+			cecho "[INFO] Removed ${#removed[@]} clone(s) of uninstalled packages: ${removed[*]}" cyan
+		fi
+	fi
+}
+
+# Names and package bases of installed foreign (AUR) packages, one per line.
+Foreign_Names_And_Bases() {
+	local -a foreign=()
+	mapfile -t foreign < <("$PACMANBIN" -Qmq 2>/dev/null || true)
+	if [ "${#foreign[@]}" -eq 0 ]; then
+		return 0
+	fi
+	printf '%s\n' "${foreign[@]}"
+	awk -v want="$(printf '%s\n' "${foreign[@]}")" '
+		BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+		FNR == 1 { sect = ""; name = "" }
+		/^%[A-Z0-9]+%$/ { sect = $0; next }
+		/^$/ { sect = ""; next }
+		sect == "%NAME%" { name = $0; next }
+		sect == "%BASE%" && (name in W) { print }
+	' "$DBPATH"/local/*/desc 2>/dev/null || true
 }
 
 Clean_Orphans() {
@@ -1060,21 +1749,24 @@ Clean_Orphans() {
 			cecho "[DRY-RUN] An unattended run would only list these (ORPHAN_REMOVE_UNATTENDED=false)" cyan
 		else
 			cecho "[DRY-RUN] Would remove them with: pacman -Rns" cyan
+			Archive_Modified_Configs "${orphans[@]}"
 		fi
 		return 0
 	fi
 
-	if [ "$SYSTEM_UPDATE_FAILED" = "true" ]; then
-		cecho "[WARNING] Skipping orphan removal because the system update failed." boldyellow
+	if System_Update_Incomplete; then
+		cecho "[WARNING] Skipping orphan removal because the system upgrade didn't complete." boldyellow
 		return 0
 	fi
 
 	if [ "$INTERACTIVE" = "true" ]; then
 		cecho "[INFO] Look over this list before confirming: anything you use directly can be kept" cyan
 		cecho "[INFO] with 'pacman -D --asexplicit <pkg>' (then re-run)." cyan
+		Archive_Modified_Configs "${orphans[@]}"
 		"$PACMANBIN" -Rns "${orphans[@]}" || cecho "[INFO] Orphaned packages were not removed." cyan
 	elif [ "$ORPHAN_REMOVE_UNATTENDED" = "true" ]; then
 		cecho "[INFO] Removing ${#orphans[@]} orphaned package(s): ${orphans[*]}" cyan
+		Archive_Modified_Configs "${orphans[@]}"
 		"$PACMANBIN" -Rns "${PAC_UNATTENDED[@]}" "${orphans[@]}" || rc=$?
 		if [ "$rc" -ne 0 ]; then
 			Warn_Handler
@@ -1086,6 +1778,46 @@ Clean_Orphans() {
 		done
 		cecho "[INFO] Review and remove them with: pacman -Rns \$(pacman -Qtdq)" cyan
 	fi
+}
+
+# 'pacman -Rns' deletes config files outright, edited or not (-n: no .pacsave).
+# Archive the ones that differ from the packaged version first, for everything
+# the removal takes (the orphans and whatever -s removes along with them).
+Archive_Modified_Configs() {
+	local -a removing=()
+	local path hash current saved count=0
+	mapfile -t removing < <("$PACMANBIN" -Rns --print --print-format '%n' "$@" 2>/dev/null || true)
+	if [ "${#removing[@]}" -eq 0 ]; then
+		return 0
+	fi
+	while IFS=$'\t' read -r path hash; do
+		path="/$path"
+		[ -f "$path" ] || continue
+		current=$(md5sum "$path" 2>/dev/null | awk '{ print $1 }') || current=""
+		if [ -n "$hash" ] && [ "$current" = "$hash" ]; then
+			continue
+		fi
+		count=$(( count + 1 ))
+		if [ "$DRY_RUN" = "true" ]; then
+			cecho "[DRY-RUN]   Would archive edited config $path to $BACKUP_DIR" cyan
+		else
+			saved=$(Archive_File "$path")
+			cecho "[INFO] Archived edited config $path to $saved" cyan
+		fi
+	done < <(Backup_Entries "${removing[@]}")
+}
+
+# "path<TAB>md5" for each file the named installed packages mark as backup
+# (config) files, from the local database.
+Backup_Entries() {
+	awk -v want="$(printf '%s\n' "$@")" '
+		BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+		FNR == 1 { sect = ""; name = "" }
+		/^%[A-Z0-9]+%$/ { sect = $0; next }
+		/^$/ { sect = ""; next }
+		sect == "%NAME%" { name = $0; next }
+		sect == "%BACKUP%" && (name in W) { print }
+	' "$DBPATH"/local/*/desc 2>/dev/null || true
 }
 
 # Arch kernels are upgraded in place (linux, linux-lts, ...), so there are no
@@ -1209,7 +1941,7 @@ Reinstall_AUR_Helper() {
 
 	CURRENT_STEP="installing build dependencies for $helper"
 	arch=$(uname -m)
-	mapfile -t deps < <(sed -nE "s/^[[:space:]]*(make)?depends(_${arch})?[[:space:]]*=[[:space:]]*//p" "$src/.SRCINFO" \
+	mapfile -t deps < <(sed -nE "s/^[[:space:]]*(make|check)?depends(_${arch})?[[:space:]]*=[[:space:]]*//p" "$src/.SRCINFO" \
 		| sed -E 's/[<>=].*//' | LC_ALL=C sort -u || true)
 	if [ "${#deps[@]}" -gt 0 ]; then
 		if [ "$helper" = "$family" ]; then
@@ -1274,7 +2006,7 @@ if [ "$ACTION" = "install" ] || [ "$ACTION" = "reset-config" ]; then
 	# Don't source the config: a broken one is exactly what --reset-config fixes.
 	Apply_CLI_Overrides
 	case "$ACTION" in
-		install)      Install_Skeleton ;;
+		install)      Read_Config_HOOKS_DIR; Install_Skeleton ;;
 		reset-config) Reset_Config ;;
 	esac
 	exit 0
@@ -1283,6 +2015,7 @@ fi
 Load_Config
 Apply_CLI_Overrides
 Validate_Config
+Require_Terminal
 Initialize_Logging
 Detect_Bin_Paths
 Setup_Unattended
@@ -1326,12 +2059,13 @@ if [ "$DRY_RUN" = "true" ]; then
 	echo
 fi
 
+# Before the pre hooks: a snapshot hook shouldn't run for a run that stops here.
+Check_Pacman_Lock
+
 if [ "$ENABLE_HOOKS" = "true" ]; then
 	Print_Header "Running pre-update scripts..."
 	Run_Hooks "pre"
 fi
-
-Check_Pacman_Lock
 
 if [ "$ENABLE_MIRROR_OPTIMIZATION" = "true" ]; then
 	if [ "$DRY_RUN" = "true" ]; then
@@ -1345,6 +2079,9 @@ fi
 if [ "$ENABLE_NEWS_CHECK" = "true" ]; then
 	Print_Header "Checking Arch news..."
 	Check_Arch_News
+	if [ "$ENABLE_SYSTEM_UPDATE" = "true" ] && [ "$NEWS_GATE" = "true" ]; then
+		News_Gate
+	fi
 fi
 
 if [ "$ENABLE_SYSTEM_UPDATE" = "true" ]; then
@@ -1363,6 +2100,20 @@ if [ "$ENABLE_AUR_UPDATE" = "true" ]; then
 		Print_Header "Updating AUR packages..."
 	fi
 	Update_AUR
+fi
+
+if [ "$ENABLE_FLATPAK_UPDATE" = "true" ]; then
+	if [ "$DRY_RUN" = "true" ]; then
+		Print_Header "Checking for Flatpak updates..."
+	else
+		Print_Header "Updating Flatpak apps..."
+	fi
+	Update_Flatpak
+fi
+
+if [ "$ENABLE_FWUPD" = "true" ]; then
+	Print_Header "Checking for firmware updates..."
+	Check_Firmware
 fi
 
 Print_Header "Checking for config files to merge..."
@@ -1396,10 +2147,7 @@ if [ "$ENABLE_KERNEL_CLEANUP" = "true" ]; then
 	Kernel_Cleanup
 fi
 
-if [ "$DRY_RUN" = "true" ]; then
-	Print_Header "Dry-run complete..."
-	cecho "[DRY-RUN] Would sync buffers to disk" cyan
-else
+if [ "$DRY_RUN" != "true" ]; then
 	Print_Header "Syncing buffers to disk..."
 	CURRENT_STEP="syncing writes out to disk"
 	if timeout 60s sync; then
@@ -1415,6 +2163,33 @@ if [ "$ENABLE_HOOKS" = "true" ]; then
 fi
 
 Reboot_Check
+
+if [ "$DRY_RUN" = "true" ] && [ "${#DRY_RUN_STOPS[@]}" -gt 0 ]; then
+	Print_Header "Dry-run complete" boldyellow
+	cecho "[DRY-RUN] A real run would have stopped:" boldyellow
+	for STOP in "${DRY_RUN_STOPS[@]}"; do
+		cecho "[DRY-RUN]   - $STOP" boldyellow
+	done
+	exit 2
+fi
+
+if [ "${#RUN_PROBLEMS[@]}" -gt 0 ]; then
+	Print_Header "Finished with problems" boldred
+	for PROBLEM in "${RUN_PROBLEMS[@]}"; do
+		cecho "[ERROR] $PROBLEM" red
+	done
+	if [ "$ENABLE_LOGGING" = "true" ]; then
+		echo "==== pac-up run finished with problems at $(date) ====" >> "$LOG_FILE"
+	fi
+	# Fail hooks get the list, e.g. for a notification.
+	PAC_UP_FAILURE=$(printf '%s\n' "${RUN_PROBLEMS[@]}")
+	export PAC_UP_FAILURE
+	CURRENT_STEP="running fail hooks"
+	# A failing critical fail hook exits quietly instead of re-running them.
+	IN_ERROR_HANDLER=1
+	Run_Hooks "fail"
+	exit 1
+fi
 
 if [ "$ENABLE_LOGGING" = "true" ]; then
 	echo "==== pac-up run completed at $(date) ====" >> "$LOG_FILE"
